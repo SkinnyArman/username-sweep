@@ -1,0 +1,137 @@
+// Package tgx wraps a logged-in Telegram user session (MTProto via gotd).
+package tgx
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gotd/td/session"
+	"github.com/gotd/td/telegram"
+	"github.com/gotd/td/telegram/auth"
+	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
+	"golang.org/x/term"
+
+	"usernamesweep/internal/env"
+)
+
+type Config struct {
+	APIID       int
+	APIHash     string
+	Phone       string // optional; prompted if empty
+	SessionPath string
+}
+
+// LoadConfig reads TG_API_ID / TG_API_HASH / TG_PHONE from the environment,
+// falling back to a .env file in the working directory.
+func LoadConfig(sessionPath string) (Config, error) {
+	env.Load(".env")
+	id, err := strconv.Atoi(os.Getenv("TG_API_ID"))
+	if err != nil || id == 0 || os.Getenv("TG_API_HASH") == "" {
+		return Config{}, errors.New("set TG_API_ID and TG_API_HASH (get them at https://my.telegram.org) in .env or the environment")
+	}
+	return Config{APIID: id, APIHash: os.Getenv("TG_API_HASH"), Phone: os.Getenv("TG_PHONE"), SessionPath: sessionPath}, nil
+}
+
+
+func NewClient(cfg Config) *telegram.Client {
+	return telegram.NewClient(cfg.APIID, cfg.APIHash, telegram.Options{
+		SessionStorage: &session.FileStorage{Path: cfg.SessionPath},
+	})
+}
+
+// Run connects and calls f with an authorized API client. If interactive is true and the
+// session is not logged in yet, it prompts for phone / code / 2FA password on the terminal.
+func Run(ctx context.Context, cfg Config, interactive bool, f func(ctx context.Context, api *tg.Client) error) error {
+	c := NewClient(cfg)
+	return c.Run(ctx, func(ctx context.Context) error {
+		st, err := c.Auth().Status(ctx)
+		if err != nil {
+			return err
+		}
+		if !st.Authorized {
+			if !interactive {
+				return errors.New("not logged in: run `./sweep login` in your own terminal first")
+			}
+			flow := auth.NewFlow(termAuth{phone: cfg.Phone}, auth.SendCodeOptions{})
+			if err := c.Auth().IfNecessary(ctx, flow); err != nil {
+				return fmt.Errorf("login: %w", err)
+			}
+		}
+		return f(ctx, c.API())
+	})
+}
+
+// termAuth prompts on the terminal. Codes and passwords never leave this process.
+type termAuth struct{ phone string }
+
+func prompt(label string) (string, error) {
+	fmt.Fprint(os.Stderr, label)
+	s, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.TrimSpace(s), err
+}
+
+func (a termAuth) Phone(context.Context) (string, error) {
+	if a.phone != "" {
+		return a.phone, nil
+	}
+	return prompt("Phone (international, e.g. +44...): ")
+}
+
+func (termAuth) Code(context.Context, *tg.AuthSentCode) (string, error) {
+	return prompt("Login code Telegram sent you: ")
+}
+
+func (termAuth) Password(context.Context) (string, error) {
+	fmt.Fprint(os.Stderr, "2FA password: ")
+	b, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(os.Stderr)
+	return string(b), err
+}
+
+func (termAuth) AcceptTermsOfService(context.Context, tg.HelpTermsOfService) error { return nil }
+
+func (termAuth) SignUp(context.Context) (auth.UserInfo, error) {
+	return auth.UserInfo{}, errors.New("this phone has no Telegram account; sign up in the app first")
+}
+
+// Verdict is Telegram's own answer to "can I set this username right now?".
+type Verdict string
+
+const (
+	Free        Verdict = "free"        // claimable right now
+	Occupied    Verdict = "occupied"    // held by some account (possibly hidden/deleted/banned) -> keep watching
+	Reserved    Verdict = "reserved"    // USERNAME_INVALID: blocked/reserved by Telegram -> never claimable
+	Collectible Verdict = "collectible" // USERNAME_PURCHASE_AVAILABLE: Fragment-only
+)
+
+// FloodWaitError means Telegram asked us to back off for Wait.
+type FloodWaitError struct{ Wait time.Duration }
+
+func (e FloodWaitError) Error() string { return fmt.Sprintf("FLOOD_WAIT %s", e.Wait) }
+
+func CheckUsername(ctx context.Context, api *tg.Client, name string) (Verdict, error) {
+	ok, err := api.AccountCheckUsername(ctx, name)
+	switch {
+	case err == nil && ok:
+		return Free, nil
+	case err == nil:
+		return Occupied, nil
+	case tgerr.Is(err, "USERNAME_OCCUPIED"):
+		return Occupied, nil
+	case tgerr.Is(err, "USERNAME_INVALID"):
+		return Reserved, nil
+	case tgerr.Is(err, "USERNAME_PURCHASE_AVAILABLE"):
+		return Collectible, nil
+	}
+	if d, ok := tgerr.AsFloodWait(err); ok {
+		return "", FloodWaitError{Wait: d}
+	}
+	return "", err
+}

@@ -1,0 +1,9 @@
+sweep
+data/classify.log
+*.session
+.env
+data/watch.log
+data/*.tmp
+data/state.json
+data/stats.txt
+data/events.log
