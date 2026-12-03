@@ -1,0 +1,26 @@
+[Unit]
+Description=sweep: Telegram username watcher + auto-claimer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sweep
+Group=sweep
+WorkingDirectory=/opt/sweep
+# Route the whole IPv6 block to this host so we can send from any address in it.
+# ("+" runs this one line as root; the watcher itself runs unprivileged.)
+ExecStartPre=+/bin/sh -c 'p=$(sed -n "s/^SWEEP_IPV6_PREFIX=//p" /opt/sweep/.env); [ -z "$p" ] || ip -6 route replace local "$p" dev lo'
+EnvironmentFile=/opt/sweep/.env
+ExecStart=/opt/sweep/sweep watch $SWEEP_WATCH_ARGS
+Restart=always
+RestartSec=5
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/sweep
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
