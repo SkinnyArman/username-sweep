@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"usernamesweep/internal/env"
+	"usernamesweep/internal/gcs"
 	"usernamesweep/internal/notify"
 	"usernamesweep/internal/tgx"
 	"usernamesweep/internal/watch"
@@ -164,11 +165,15 @@ func watchCmd(args []string) {
 	if err := bot.Send(ctx, "👀 sweep watcher started — "+mode); err != nil {
 		logger.Printf("bot: %v", err)
 	}
-	if *rankEvery > 0 {
+	if b := os.Getenv("SWEEP_BUCKET"); b != "" {
+		// Scout ranks and publishes; the hunter just pulls.
+		go syncLoop(ctx, gcs.New(b), *dir, 5*time.Minute, logger, func(m string) { bot.Send(ctx, m) })
+		logger.Printf("syncing watchlist from gs://%s every 5m (local re-rank off)", b)
+	} else if *rankEvery > 0 {
 		go rankLoop(ctx, *rankEvery, *rankArgs, journal, logger)
 	}
 	if session != nil && *recheckEvery > 0 {
-		go rc.loop(ctx, *recheckEvery, authority, journal, logger, func(ctx context.Context, e watch.Event) {
+		go rc.loop(ctx, *recheckEvery, session, authority, journal, logger, func(ctx context.Context, e watch.Event) {
 			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢"}[e.Kind]
 			if icon == "" {
 				return

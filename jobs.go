@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"usernamesweep/internal/gcs"
 	"usernamesweep/internal/tgx"
 	"usernamesweep/internal/watch"
 )
@@ -71,23 +73,27 @@ type recheck struct {
 
 	mu    sync.Mutex
 	State struct {
-		Cursor int       `json:"cursor"`
-		Cycles int       `json:"cycles"`
-		Found  []string  `json:"found,omitempty"`
-		Last   time.Time `json:"last"`
+		Cursor int                  `json:"cursor"` // names asked this cycle
+		Cycles int                  `json:"cycles"`
+		Found  []string             `json:"found,omitempty"`
+		Last   time.Time            `json:"last"`
+		Seen   map[string]time.Time `json:"seen,omitempty"` // last time each name was asked
 	}
 	total int
 }
 
 func (r *recheck) path() string { return r.dir + "/recheck.json" }
 
+// names: the scout's to-verify list (data/unverified.txt) plus everything Telegram
+// already called reserved.
 func (r *recheck) names() []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, p := range []string{r.dir + "/unhuntable.txt", r.dir + "/pool/unhuntable.txt"} {
+	for _, p := range []string{r.dir + "/unverified.txt", r.dir + "/unhuntable.txt", r.dir + "/pool/unhuntable.txt"} {
 		rows, _ := readTSV(p)
 		for _, row := range rows {
-			if col(row, 2) == "reserved (telegram)" && !seen[row[0]] {
+			st := col(row, 2)
+			if (st == "reserved (telegram)" || st == "free_now") && !seen[row[0]] {
 				seen[row[0]] = true
 				out = append(out, row[0])
 			}
@@ -114,7 +120,7 @@ func (r *recheck) save() {
 	os.Rename(r.path()+".tmp", r.path())
 }
 
-func (r *recheck) loop(ctx context.Context, every time.Duration, auth watch.Authority, j *watch.Journal, logger *log.Logger, emit func(context.Context, watch.Event)) {
+func (r *recheck) loop(ctx context.Context, every time.Duration, s *tgx.Session, auth watch.Authority, j *watch.Journal, logger *log.Logger, emit func(context.Context, watch.Event)) {
 	if b, err := os.ReadFile(r.path()); err == nil {
 		json.Unmarshal(b, &r.State)
 	}
@@ -130,19 +136,52 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, auth watch.Auth
 		if len(names) == 0 {
 			continue
 		}
+		// Ask the name asked longest ago (never-asked first).
 		r.mu.Lock()
+		if r.State.Seen == nil {
+			r.State.Seen = map[string]time.Time{}
+		}
 		r.total = len(names)
-		if r.State.Cursor >= len(names) {
+		name := names[0]
+		for _, n := range names {
+			if r.State.Seen[n].Before(r.State.Seen[name]) {
+				name = n
+			}
+		}
+		if !r.State.Seen[name].IsZero() && r.State.Cursor >= len(names) {
 			r.State.Cursor = 0
 			r.State.Cycles++
 		}
-		name := names[r.State.Cursor]
 		r.State.Cursor++
+		r.State.Seen[name] = time.Now().UTC()
 		r.State.Last = time.Now().UTC()
 		r.mu.Unlock()
 
-		out, detail := auth(ctx, name, "reserved")
-		j.Write("recheck", map[string]any{"name": name, "outcome": int(out), "detail": detail})
+		// Own budget: ask Telegram directly; only a real "free" goes to the claim path.
+		v, err := s.Check(ctx, name)
+		var fw tgx.FloodWaitError
+		if errors.As(err, &fw) {
+			logger.Printf("recheck: telegram flood wait %s, pausing", fw.Wait)
+			j.Write("recheck", map[string]any{"name": name, "flood_wait_s": int(fw.Wait.Seconds())})
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(fw.Wait + time.Second):
+			}
+			continue
+		}
+		if err != nil {
+			j.Write("recheck", map[string]any{"name": name, "err": err.Error()})
+			continue
+		}
+		out, detail := watch.OutUnhuntable, "telegram: "+string(v)
+		switch v {
+		case tgx.Free:
+			out, detail = auth(ctx, name, "reserved")
+		case tgx.Occupied:
+			out = watch.OutOccupied
+		}
+		j.Write("recheck", map[string]any{"name": name, "verdict": string(v), "outcome": int(out), "detail": detail})
 		switch out {
 		case watch.OutClaimed, watch.OutFree:
 			r.mu.Lock()
@@ -158,5 +197,42 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, auth watch.Auth
 			logger.Printf("reserved name @%s is now held by someone (add it to the watch list?)", name)
 		}
 		r.save()
+	}
+}
+
+// syncLoop pulls the scout's published lists from the bucket every interval and writes
+// them atomically when they change; the watcher reloads watchlist.txt by itself.
+func syncLoop(ctx context.Context, b *gcs.Client, dir string, every time.Duration, logger *log.Logger, alert func(string)) {
+	files := map[string]string{"watchlist.txt": dir + "/watchlist.txt", "unverified.txt": dir + "/unverified.txt"}
+	fails := 0
+	for {
+		ok := true
+		for obj, local := range files {
+			data, err := b.Get(ctx, obj)
+			if err == gcs.ErrNotFound {
+				continue // scout hasn't published yet
+			}
+			if err != nil {
+				ok = false
+				logger.Printf("sync %s: %v", obj, err)
+				continue
+			}
+			if old, _ := os.ReadFile(local); string(old) == string(data) {
+				continue
+			}
+			if os.WriteFile(local+".tmp", data, 0o644) == nil && os.Rename(local+".tmp", local) == nil {
+				logger.Printf("synced %s from bucket (%d bytes)", obj, len(data))
+			}
+		}
+		if ok {
+			fails = 0
+		} else if fails++; fails == 6 {
+			alert(fmt.Sprintf("⚠️ hunter can't sync from the bucket for %s", 6*every))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(every):
+		}
 	}
 }
