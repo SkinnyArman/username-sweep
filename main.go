@@ -6,6 +6,7 @@
 //	sweep watch      long-running watcher: re-checks huntable names per tier, alerts on drops,
 //	                 and (when logged in) verifies instantly and auto-claims onto holder channels
 //	sweep rank       score held names by value x drop-likelihood -> data/ranked.tsv, data/watchlist.txt
+//	sweep scout      nonstop funnel: classify pools, rank, publish watchlist to the bucket
 //	sweep claim X    park @X on a holder channel right now
 //	sweep holders    list claimed names; -prepare N makes spare holder channels
 package main
@@ -31,7 +32,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: sweep <classify|login|verify|rank|watch|claim|holders> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: sweep <classify|login|verify|rank|scout|watch|claim|holders> [flags]")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -47,6 +48,8 @@ func main() {
 		claimCmd(os.Args[2:])
 	case "rank":
 		rankCmd(os.Args[2:])
+	case "scout":
+		scoutCmd(os.Args[2:])
 	case "holders":
 		holdersCmd(os.Args[2:])
 	default:
