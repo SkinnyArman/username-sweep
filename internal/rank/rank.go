@@ -166,8 +166,16 @@ func Value(name, category string, freqRank int) int {
 		v += 20
 	case "names":
 		v += 8
+	case "pal5", "pal6":
+		v += 15 // memorable shape
+	case "en_freq":
+		v += 5
 	}
-	if freqRank > 0 && (category == "en5" || category == "en6" || category == "tier2") {
+	if strings.HasPrefix(category, "lang_") {
+		v += 8 // real word in another language: less contested than English
+	}
+	freqCat := category == "en5" || category == "en6" || category == "tier2" || category == "en_freq" || strings.HasPrefix(category, "lang_")
+	if freqRank > 0 && freqCat {
 		v += int(25 * (1 - math.Log(float64(freqRank))/math.Log(50000)))
 	} else if category == "tier2" {
 		v += 12
