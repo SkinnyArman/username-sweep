@@ -39,7 +39,6 @@ func LoadConfig(sessionPath string) (Config, error) {
 	return Config{APIID: id, APIHash: os.Getenv("TG_API_HASH"), Phone: os.Getenv("TG_PHONE"), SessionPath: sessionPath}, nil
 }
 
-
 func NewClient(cfg Config) *telegram.Client {
 	return telegram.NewClient(cfg.APIID, cfg.APIHash, telegram.Options{
 		SessionStorage: &session.FileStorage{Path: cfg.SessionPath},
