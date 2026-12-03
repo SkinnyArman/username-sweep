@@ -7,3 +7,14 @@ data/*.tmp
 data/state.json
 data/stats.txt
 data/events.log
+data/holders.json
+data/profiles.json
+data/*.log
+data/pool/*.log
+build/
+data/*-report.txt
+data/*-summary.txt
+data/pool/*-summary.txt
+data/pool/retry/
+data/logs/
+data/recheck.json
