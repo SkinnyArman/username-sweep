@@ -2,18 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/gotd/td/tg"
-
-	"usernamesweep/internal/check"
 	"usernamesweep/internal/env"
 	"usernamesweep/internal/notify"
 	"usernamesweep/internal/tgx"
@@ -23,11 +22,22 @@ import (
 func watchCmd(args []string) {
 	fs := flag.NewFlagSet("watch", flag.ExitOnError)
 	dir := fs.String("data", "data", "data directory (reads huntable.txt, writes state.json / stats.txt / events.log)")
-	intervals := fs.String("every", "tier1=10m,tier2=2h,tier3=6h,tier4=1h", "check interval per tier")
+	list := fs.String("list", "", "names to watch (default: data/watchlist.txt from `sweep rank`, else data/huntable.txt)")
+	intervals := fs.String("every", "hot=15m,warm=2h,cold=12h,tier1=10m,tier2=2h,tier3=6h,tier4=1h", "check interval per tier/bucket")
 	perMin := fs.Float64("per-min", 20, "max t.me/Fragment requests per minute")
 	workers := fs.Int("c", 4, "concurrent workers")
-	confirm := fs.Duration("confirm-after", 15*time.Second, "wait before re-checking a suspected drop")
-	sess := fs.String("session", "data/tg.session", "Telegram session for auto-verifying drops (optional)")
+	confirm := fs.Duration("confirm-after", 15*time.Second, "no-login mode: wait before re-checking a suspected drop")
+	sess := fs.String("session", "data/tg.session", "Telegram session (enables instant verify + auto-claim)")
+	claim := fs.Bool("claim", true, "auto-claim verified-free names onto holder channels (needs a session)")
+	claimTiers := fs.String("claim-tiers", "all", "tiers to auto-claim (comma list, or \"all\"); other tiers only alert")
+	maxClaims := fs.Int("max-claims-day", 0, "auto-claim cap per 24h (0 = no cap)")
+	maxAsks := fs.Int("max-tg-per-hour", 20, "cap on Telegram check/claim calls per hour (protects the account)")
+	maxPerMin := fs.Float64("max-per-min", 0, "adaptive rate may climb up to this many req/min (0 = fixed at -per-min)")
+	digestHour := fs.Int("digest-hour", 5, "UTC hour for the daily digest to the bot (5 = 08:30 Tehran)")
+	logsKeep := fs.Int("logs-keep", 7, "days of structured logs to keep in data/logs")
+	rankEvery := fs.Duration("rank-every", 24*time.Hour, "re-rank the list this often (0 = never)")
+	rankArgs := fs.String("rank-args", "-rps 2 -hot 200 -warm 1500", "flags for the periodic `sweep rank`")
+	recheckEvery := fs.Duration("recheck-every", 10*time.Minute, "ask Telegram about one reserved name this often (0 = off)")
 	fs.Parse(args)
 
 	env.Load(".env")
@@ -40,68 +50,299 @@ func watchCmd(args []string) {
 		}
 		iv[k] = d
 	}
+	tiersOK := map[string]bool{}
+	allTiers := *claimTiers == "all"
+	for _, t := range strings.Split(*claimTiers, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			tiersOK[t] = true
+		}
+	}
 
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	bot := notify.FromEnv()
 	if bot == nil {
 		logger.Print("no TG_BOT_TOKEN/TG_CHAT_ID: alerts go to the log and data/events.log only")
 	}
-	verifyDrops := false
-	if _, err := os.Stat(*sess); err == nil {
-		verifyDrops = true
-		logger.Print("telegram session found: drops will be verified with account.checkUsername")
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var authority watch.Authority
+	var session *tgx.Session
+	if _, err := os.Stat(*sess); err == nil {
+		cfg, err := tgx.LoadConfig(*sess)
+		if err != nil {
+			fatal(err)
+		}
+		session, err = tgx.StartSession(ctx, cfg, *dir+"/holders.json", logger.Printf)
+		if err != nil {
+			fatal(fmt.Errorf("telegram session: %w", err))
+		}
+		slotsFull := slotNotifier(bot, logger)
+		if *claim {
+			if err := session.EnsureSpare(ctx, 1); err != nil {
+				logger.Printf("could not prepare a holder channel (will retry on claim): %v", err)
+				if errors.Is(err, tgx.ErrNoSlots) {
+					slotsFull(ctx, "")
+				}
+			}
+		}
+		authority = newAuthority(session, *claim, func(t string) bool { return allTiers || tiersOK[t] }, *maxClaims, *maxAsks, logger, slotsFull)
+		go pingLoop(ctx, session)
+		logger.Printf("telegram connected: drops are verified instantly; auto-claim=%v tiers=%s cap=%d/day, spare holders=%d",
+			*claim, *claimTiers, *maxClaims, session.Spare())
+	} else {
+		logger.Print("no telegram session: drops are confirmed via t.me + Fragment only (run ./sweep login to enable claiming)")
+	}
+
+	if *list == "" {
+		*list = *dir + "/huntable.txt"
+		if _, err := os.Stat(*dir + "/watchlist.txt"); err == nil {
+			*list = *dir + "/watchlist.txt"
+		}
+	}
+	logger.Printf("watch list: %s", *list)
+	journal := &watch.Journal{Dir: *dir + "/logs", Keep: *logsKeep}
+	defer journal.Close()
+	rc := &recheck{dir: *dir}
 	w := watch.New(watch.Config{
+		MaxPerMinute: *maxPerMin,
+		Journal:      journal,
+		DigestHour:   *digestHour,
+		OnAlert: func(ctx context.Context, msg string) {
+			if err := bot.Send(ctx, msg); err != nil {
+				logger.Printf("bot: %v", err)
+			}
+		},
+		ExtraHealth: func() map[string]string {
+			if session == nil {
+				return nil
+			}
+			if h := session.Health(); h != "" {
+				return map[string]string{"telegram": h}
+			}
+			return nil
+		},
+		DigestExtra: func() string {
+			if session == nil {
+				return "telegram: not logged in (alert-only)"
+			}
+			return fmt.Sprintf("claimed so far %d · spare holder channels %d · %s", len(session.Claimed()), session.Spare(), rc.status())
+		},
 		DataDir:      *dir,
+		ListFile:     *list,
 		Intervals:    iv,
 		DefaultEvery: 2 * time.Hour,
 		PerMinute:    *perMin,
 		Workers:      *workers,
 		ConfirmAfter: *confirm,
+		Authority:    authority,
 		Logf:         logger.Printf,
 		OnEvent: func(ctx context.Context, e watch.Event) {
-			if e.Kind == "FALSE_ALARM" {
-				return
+			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢", "BECAME_NFT": "💎", "CLAIMED_BY_SOMEONE": "⚪"}[e.Kind]
+			if icon == "" {
+				return // FALSE_ALARM / UNHUNTABLE: log only
 			}
-			msg := fmt.Sprintf("%s  @%s  [%s]\n%s\nhttps://t.me/%s", e.Kind, e.Name, e.Tier, e.Detail, e.Name)
-			if e.Kind == "DROPPED" && verifyDrops {
-				msg += "\ntelegram says: " + telegramVerdict(ctx, *sess, e.Name)
-			}
+			msg := fmt.Sprintf("%s %s  @%s  [%s]\n%s\nhttps://t.me/%s", icon, e.Kind, e.Name, e.Tier, e.Detail, e.Name)
 			if err := bot.Send(ctx, msg); err != nil {
 				logger.Printf("bot: %v", err)
 			}
+			if e.Kind == "CLAIMED" {
+				appendLine(*dir+"/claimed.txt", fmt.Sprintf("%s\t%s\t%s", e.Name, e.Tier, e.Time.Format(time.RFC3339)))
+			}
 		},
-	}, check.NewClient())
+	}, httpClient())
 
 	if err := w.Load(); err != nil {
 		fatal(err)
 	}
-	logger.Printf("watching (rate cap %.0f/min, tiers %s). live stats: %s/stats.txt", *perMin, *intervals, *dir)
+	mode := "alert-only (no login)"
+	if session != nil {
+		mode = fmt.Sprintf("logged in, auto-claim %v for %s (max %d/day)", *claim, *claimTiers, *maxClaims)
+	}
+	logger.Printf("watching (rate %.0f/min, adaptive up to %.0f/min, tiers %s). live stats: %s/stats.txt, logs: %s/logs", *perMin, max(*perMin, *maxPerMin), *intervals, *dir, *dir)
+	if err := bot.Send(ctx, "👀 sweep watcher started — "+mode); err != nil {
+		logger.Printf("bot: %v", err)
+	}
+	if *rankEvery > 0 {
+		go rankLoop(ctx, *rankEvery, *rankArgs, journal, logger)
+	}
+	if session != nil && *recheckEvery > 0 {
+		go rc.loop(ctx, *recheckEvery, authority, journal, logger, func(ctx context.Context, e watch.Event) {
+			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢"}[e.Kind]
+			if icon == "" {
+				return
+			}
+			bot.Send(ctx, fmt.Sprintf("%s %s  @%s  [was reserved]\n%s\nhttps://t.me/%s", icon, e.Kind, e.Name, e.Detail, e.Name))
+			if e.Kind == "CLAIMED" {
+				appendLine(*dir+"/claimed.txt", fmt.Sprintf("%s\treserved-recheck\t%s", e.Name, time.Now().UTC().Format(time.RFC3339)))
+			}
+		})
+	}
 	if err := w.Run(ctx); err != nil {
 		fatal(err)
 	}
 	logger.Print("stopped; state saved")
 }
 
-func telegramVerdict(ctx context.Context, sess, name string) string {
-	cfg, err := tgx.LoadConfig(sess)
+// newAuthority builds the "ask Telegram / claim" step with daily and hourly caps.
+func newAuthority(s *tgx.Session, claim bool, tierOK func(string) bool, maxClaims, maxAsks int, logger *log.Logger, slotsFull func(context.Context, string)) watch.Authority {
+	var mu sync.Mutex
+	var asks, claims []time.Time
+	within := func(ts []time.Time, d time.Duration) []time.Time {
+		cut := time.Now().Add(-d)
+		out := ts[:0]
+		for _, t := range ts {
+			if t.After(cut) {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	return func(ctx context.Context, name, tier string) (watch.Outcome, string) {
+		mu.Lock()
+		asks = within(asks, time.Hour)
+		claims = within(claims, 24*time.Hour)
+		if len(asks) >= maxAsks {
+			mu.Unlock()
+			return watch.OutFree, "t.me looks empty, NOT verified (hourly Telegram budget used up) — check manually"
+		}
+		asks = append(asks, time.Now())
+		canClaim := claim && tierOK(tier) && (maxClaims <= 0 || len(claims) < maxClaims)
+		mu.Unlock()
+
+		if canClaim {
+			h, err := s.Claim(ctx, name)
+			switch {
+			case err == nil:
+				mu.Lock()
+				claims = append(claims, time.Now())
+				mu.Unlock()
+				go func() {
+					if err := s.EnsureSpare(context.Background(), 1); err != nil {
+						logger.Printf("prepare next holder: %v", err)
+						if errors.Is(err, tgx.ErrNoSlots) {
+							slotsFull(context.Background(), "")
+						}
+					}
+				}()
+				return watch.OutClaimed, fmt.Sprintf("parked on your channel %d — it's yours", h.ID)
+			case errors.Is(err, tgx.ErrTaken):
+				return watch.OutOccupied, "telegram: still occupied"
+			case errors.Is(err, tgx.ErrNotHere):
+				return watch.OutUnhuntable, "telegram: reserved or Fragment-only"
+			case errors.Is(err, tgx.ErrNoSlots):
+				slotsFull(ctx, name)
+				return watch.OutFree, "FREE but this account has no public-channel slots left — claim it by hand NOW"
+			default:
+				return watch.OutFree, "t.me empty; claim failed: " + err.Error()
+			}
+		}
+
+		v, err := s.Check(ctx, name)
+		if err != nil {
+			return watch.OutFree, "t.me empty; telegram check failed: " + err.Error()
+		}
+		why := "auto-claim off for " + tier
+		if claim && tierOK(tier) {
+			why = fmt.Sprintf("daily auto-claim cap (%d) reached", maxClaims)
+		}
+		switch v {
+		case tgx.Free:
+			return watch.OutFree, "FREE — claimable now (" + why + "). ./sweep claim " + name
+		case tgx.Occupied:
+			return watch.OutOccupied, "telegram: still occupied"
+		default:
+			return watch.OutUnhuntable, "telegram: " + string(v)
+		}
+	}
+}
+
+// slotNotifier tells you (at most every 6h, or whenever a free name is being missed) that
+// the account can't hold more public usernames.
+func slotNotifier(bot *notify.Bot, logger *log.Logger) func(context.Context, string) {
+	var mu sync.Mutex
+	var last time.Time
+	return func(ctx context.Context, missed string) {
+		mu.Lock()
+		if missed == "" && time.Since(last) < 6*time.Hour {
+			mu.Unlock()
+			return
+		}
+		last = time.Now()
+		mu.Unlock()
+		msg := "🚫 OUT OF SLOTS: this account can't own more public channels, so sweep can't take more names.\nFree a slot (delete a holder you don't want) or log in another account."
+		if missed != "" {
+			msg += "\n\nMissing right now: @" + missed + " is FREE — grab it by hand: https://t.me/" + missed
+		}
+		logger.Print("out of public channel slots")
+		if err := bot.Send(ctx, msg); err != nil {
+			logger.Printf("bot: %v", err)
+		}
+	}
+}
+
+// claimCmd: ./sweep claim <name> — park a name on a holder channel right now.
+func claimCmd(args []string) {
+	fs := flag.NewFlagSet("claim", flag.ExitOnError)
+	sess := fs.String("session", "data/tg.session", "session file")
+	dir := fs.String("data", "data", "data directory")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		fatal(errors.New("usage: sweep claim <username>"))
+	}
+	name := strings.ToLower(strings.TrimPrefix(fs.Arg(0), "@"))
+	cfg, err := tgx.LoadConfig(*sess)
 	if err != nil {
-		return "unverified (" + err.Error() + ")"
+		fatal(err)
 	}
-	var v tgx.Verdict
-	err = tgx.Run(ctx, cfg, false, func(ctx context.Context, api *tg.Client) error {
-		v, err = tgx.CheckUsername(ctx, api, name)
-		return err
-	})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	s, err := tgx.StartSession(ctx, cfg, *dir+"/holders.json", log.New(os.Stderr, "", 0).Printf)
 	if err != nil {
-		return "unverified (" + err.Error() + ")"
+		fatal(err)
 	}
-	if v == tgx.Free {
-		return "FREE — claimable now"
+	h, err := s.Claim(ctx, name)
+	if err != nil {
+		fatal(fmt.Errorf("claim @%s: %w", name, err))
 	}
-	return string(v)
+	appendLine(*dir+"/claimed.txt", fmt.Sprintf("%s\tmanual\t%s", name, time.Now().UTC().Format(time.RFC3339)))
+	fmt.Printf("claimed @%s on channel %d — https://t.me/%s\n", name, h.ID, name)
+}
+
+// holdersCmd: ./sweep holders [-prepare N] — list claimed names / make spare holder channels.
+func holdersCmd(args []string) {
+	fs := flag.NewFlagSet("holders", flag.ExitOnError)
+	sess := fs.String("session", "data/tg.session", "session file")
+	dir := fs.String("data", "data", "data directory")
+	prepare := fs.Int("prepare", 0, "create spare holder channels until this many are ready")
+	fs.Parse(args)
+	cfg, err := tgx.LoadConfig(*sess)
+	if err != nil {
+		fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	s, err := tgx.StartSession(ctx, cfg, *dir+"/holders.json", log.New(os.Stderr, "", 0).Printf)
+	if err != nil {
+		fatal(err)
+	}
+	if *prepare > 0 {
+		if err := s.EnsureSpare(ctx, *prepare); err != nil {
+			fatal(err)
+		}
+	}
+	for _, h := range s.Claimed() {
+		fmt.Printf("@%-16s channel %d  claimed %s\n", h.Username, h.ID, h.ClaimedAt.Format("2006-01-02 15:04"))
+	}
+	fmt.Printf("spare holder channels: %d\n", s.Spare())
+}
+
+func appendLine(path, line string) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintln(f, line)
 }

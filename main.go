@@ -3,7 +3,11 @@
 //	sweep classify   one-time pass: split targets.txt into huntable / unhuntable using Fragment + t.me
 //	sweep login      interactive Telegram login (run in your own terminal); saves data/tg.session
 //	sweep verify     ask Telegram itself (account.checkUsername) about data/free_now.txt
-//	sweep watch      long-running watcher: re-checks huntable names per tier, alerts on drops
+//	sweep watch      long-running watcher: re-checks huntable names per tier, alerts on drops,
+//	                 and (when logged in) verifies instantly and auto-claims onto holder channels
+//	sweep rank       score held names by value x drop-likelihood -> data/ranked.tsv, data/watchlist.txt
+//	sweep claim X    park @X on a holder channel right now
+//	sweep holders    list claimed names; -prepare N makes spare holder channels
 package main
 
 import (
@@ -21,12 +25,13 @@ import (
 	"time"
 
 	"usernamesweep/internal/check"
+	"usernamesweep/internal/env"
 	"usernamesweep/internal/targets"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: sweep <classify|login|verify|watch> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: sweep <classify|login|verify|rank|watch|claim|holders> [flags]")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -38,6 +43,12 @@ func main() {
 		verify(os.Args[2:])
 	case "watch":
 		watchCmd(os.Args[2:])
+	case "claim":
+		claimCmd(os.Args[2:])
+	case "rank":
+		rankCmd(os.Args[2:])
+	case "holders":
+		holdersCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
 		os.Exit(2)
@@ -66,7 +77,7 @@ func classify(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	c := check.NewClient()
+	c := httpClient()
 	tick := time.NewTicker(time.Duration(float64(time.Second) / *rps))
 	defer tick.Stop()
 	wait := func() error {
@@ -249,4 +260,18 @@ func summarize(results []result, total int, took time.Duration) {
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "error:", err)
 	os.Exit(1)
+}
+
+// httpClient returns the t.me/Fragment client: rotating over SWEEP_IPV6_PREFIX (from the
+// environment or .env) when set, else a normal keep-alive client.
+func httpClient() *check.Client {
+	env.Load(".env")
+	c, err := check.NewClientFromEnv()
+	if err != nil {
+		fatal(err)
+	}
+	if p := os.Getenv("SWEEP_IPV6_PREFIX"); p != "" {
+		fmt.Fprintf(os.Stderr, "rotating source IPs across %s\n", p)
+	}
+	return c
 }
