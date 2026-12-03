@@ -3,10 +3,13 @@ package check
 
 import (
 	"context"
+	crand "crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -33,6 +36,49 @@ func NewClient() *Client {
 		HTTP:       &http.Client{Transport: tr, Timeout: 15 * time.Second},
 		MaxRetries: 5,
 	}
+}
+
+// NewRotatingClient sends every request from a fresh random source address inside an
+// IPv6 prefix routed to this host (e.g. a VPS's /64), so per-IP rate limits apply per
+// request instead of per server. The host needs: sysctl net.ipv6.ip_nonlocal_bind=1 and
+// `ip -6 route replace local <prefix> dev lo` (deploy/setup.sh does both).
+func NewRotatingClient(prefix string) (*Client, error) {
+	_, ipnet, err := net.ParseCIDR(prefix)
+	if err != nil || ipnet.IP.To4() != nil {
+		return nil, fmt.Errorf("bad IPv6 prefix %q", prefix)
+	}
+	ones, _ := ipnet.Mask.Size()
+	if ones > 112 {
+		return nil, fmt.Errorf("IPv6 prefix %s too small to rotate", prefix)
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DisableKeepAlives = true // one connection (and so one source IP) per request
+	tr.ForceAttemptHTTP2 = false
+	tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+		d := net.Dialer{Timeout: 10 * time.Second, LocalAddr: &net.TCPAddr{IP: randomIn(ipnet)}}
+		return d.DialContext(ctx, "tcp6", addr)
+	}
+	return &Client{
+		HTTP:       &http.Client{Transport: tr, Timeout: 15 * time.Second},
+		MaxRetries: 5,
+	}, nil
+}
+
+func randomIn(n *net.IPNet) net.IP {
+	ip := make(net.IP, net.IPv6len)
+	crand.Read(ip)
+	for i := range ip {
+		ip[i] = n.IP[i]&n.Mask[i] | ip[i]&^n.Mask[i]
+	}
+	return ip
+}
+
+// NewClientFromEnv rotates over SWEEP_IPV6_PREFIX when set, else uses the default client.
+func NewClientFromEnv() (*Client, error) {
+	if p := os.Getenv("SWEEP_IPV6_PREFIX"); p != "" {
+		return NewRotatingClient(p)
+	}
+	return NewClient(), nil
 }
 
 // get fetches url, retrying 429/5xx/network errors with exponential backoff.
@@ -75,6 +121,11 @@ func (c *Client) get(ctx context.Context, url string) (string, string, error) {
 		return string(body), resp.Request.URL.String(), nil
 	}
 	return "", "", lastErr
+}
+
+// Get fetches a page with the shared retry/backoff policy. Returns body and final URL.
+func (c *Client) Get(ctx context.Context, url string) (string, string, error) {
+	return c.get(ctx, url)
 }
 
 // FragmentStatus is what fragment.com says about a username.
