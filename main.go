@@ -50,6 +50,8 @@ func main() {
 		rankCmd(os.Args[2:])
 	case "scout":
 		scoutCmd(os.Args[2:])
+	case "iptest":
+		iptestCmd(os.Args[2:])
 	case "holders":
 		holdersCmd(os.Args[2:])
 	default:
