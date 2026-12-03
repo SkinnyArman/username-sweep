@@ -116,7 +116,20 @@ type FloodWaitError struct{ Wait time.Duration }
 func (e FloodWaitError) Error() string { return fmt.Sprintf("FLOOD_WAIT %s", e.Wait) }
 
 func CheckUsername(ctx context.Context, api *tg.Client, name string) (Verdict, error) {
-	ok, err := api.AccountCheckUsername(ctx, name)
+	var ok bool
+	var err error
+	// Telegram sometimes answers 5xx (e.g. RPC_MCGET_FAIL) for a moment: retry those.
+	for attempt, wait := 0, 2*time.Second; attempt < 4; attempt, wait = attempt+1, wait*2 {
+		ok, err = api.AccountCheckUsername(ctx, name)
+		if e, isRPC := tgerr.As(err); !isRPC || e.Code < 500 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 	switch {
 	case err == nil && ok:
 		return Free, nil
