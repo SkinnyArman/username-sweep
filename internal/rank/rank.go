@@ -161,7 +161,7 @@ func Value(name, category string, freqRank int) int {
 	case "tier4", "persian":
 		v += 30
 	case "crypto":
-		v += 25
+		v += 10 // most tickers aren't words; real crypto words are in tier1/tier4
 	case "mena":
 		v += 20
 	case "names":

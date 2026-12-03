@@ -31,7 +31,7 @@ type ranked struct {
 func rankCmd(args []string) {
 	fs := flag.NewFlagSet("rank", flag.ExitOnError)
 	lists := fs.String("lists", "data/huntable.txt,data/pool/huntable.txt", "huntable lists to merge")
-	metaPath := fs.String("meta", "data/pool/meta.tsv", "category/frequency metadata for pool names")
+	metaPath := fs.String("meta", "data/pool/meta.tsv,data/scout/pool-meta.tsv", "category/frequency metadata (comma list)")
 	freqPath := fs.String("freq", "data/freq.tsv", "word frequency ranks (name<TAB>rank)")
 	cachePath := fs.String("cache", "data/profiles.json", "profile cache")
 	maxAge := fs.Duration("max-age", 24*time.Hour, "refetch profiles older than this")
@@ -40,6 +40,8 @@ func rankCmd(args []string) {
 	hot := fs.Int("hot", 100, "top N names -> hot bucket")
 	warm := fs.Int("warm", 500, "next N names -> warm bucket")
 	top := fs.Int("top", 40, "rows to print")
+	maxFetch := fs.Int("max-fetch", 0, "fetch at most this many new profiles per run (0 = all); unprofiled names are watched as cold")
+	outDir := fs.String("out", "data", "where to write ranked.tsv and watchlist.txt")
 	fs.Parse(args)
 
 	// Inputs: held names only (free_now ones were all reserved when verified).
@@ -63,7 +65,7 @@ func rankCmd(args []string) {
 		}
 	}
 	freq := map[string]int{}
-	for _, p := range []string{*freqPath, *metaPath} {
+	for _, p := range append([]string{*freqPath}, strings.Split(*metaPath, ",")...) {
 		rows, _ := readTSV(p)
 		for _, r := range rows {
 			n, _ := strconv.Atoi(col(r, len(r)-1))
@@ -83,7 +85,10 @@ func rankCmd(args []string) {
 			todo = append(todo, n)
 		}
 	}
-	fmt.Fprintf(os.Stderr, "%d held names, %d need a fresh t.me profile\n", len(names), len(todo))
+	if *maxFetch > 0 && len(todo) > *maxFetch {
+		todo = todo[:*maxFetch]
+	}
+	fmt.Fprintf(os.Stderr, "%d held names, fetching %d profiles this run\n", len(names), len(todo))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -182,10 +187,20 @@ feed:
 			r.Kind, strconv.Itoa(r.Audience), yn(r.Photo), yn(r.Bio), lp, r.Category, r.Bucket})
 		wl = append(wl, []string{r.Name, r.Bucket, "held"})
 	}
-	if err := writeTSV("data/ranked.tsv", stamp+"\n# rank\tname\tscore\tvalue\tdrop\tkind\taudience\tphoto\tbio\tlast_post\tcategory\tbucket", rows); err != nil {
+	// Names without a profile yet are still watched, at the cold interval.
+	ranked := map[string]bool{}
+	for _, r := range out {
+		ranked[r.Name] = true
+	}
+	for _, n := range names {
+		if !ranked[n] {
+			wl = append(wl, []string{n, "cold", "held"})
+		}
+	}
+	if err := writeTSV(*outDir+"/ranked.tsv", stamp+"\n# rank\tname\tscore\tvalue\tdrop\tkind\taudience\tphoto\tbio\tlast_post\tcategory\tbucket", rows); err != nil {
 		fatal(err)
 	}
-	if err := writeTSV("data/watchlist.txt", stamp+"\n# name\tbucket\tstatus  (watcher input: hot/warm/cold)", wl); err != nil {
+	if err := writeTSV(*outDir+"/watchlist.txt", stamp+"\n# name\tbucket\tstatus  (watcher input: hot/warm/cold)", wl); err != nil {
 		fatal(err)
 	}
 	printRanking(out, *top)
