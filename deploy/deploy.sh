@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# Deploy sweep to a VPS:   deploy/deploy.sh root@SERVER_IP
-# Safe to re-run: rebuilds, uploads the binary + state, restarts the service.
+# Deploy sweep to a VM:   deploy/deploy.sh USER@SERVER_IP [hunter|scout]
+#   hunter (default): watcher + Telegram session + auto-claim
+#   scout:            nonstop classify/rank, publishes to the bucket (no Telegram session)
+# Set SWEEP_BUCKET (env or .env) to sync hunter <-> scout through Cloud Storage.
 #
-# IMPORTANT: after deploying, don't run `./sweep watch/verify/claim` on your Mac with the
-# same data/tg.session — two clients on one Telegram session can get it revoked.
+# Safe to re-run: rebuilds and replaces the binary, .env and service. Data files are
+# only uploaded if the server doesn't have them yet, so the server's newer state
+# (claims, holders, watch progress, classification log) is never overwritten.
+#
+# IMPORTANT: once the hunter runs on the server, don't run `./sweep watch/verify/claim`
+# on your Mac with the same data/tg.session — two clients on one session can get it revoked.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export COPYFILE_DISABLE=1   # no macOS ._ files in the tarballs
 
-HOST=${1:?usage: deploy/deploy.sh root@SERVER_IP}
+HOST=${1:?usage: deploy/deploy.sh USER@SERVER_IP [hunter|scout]}
+ROLE=${2:-hunter}
+case $ROLE in hunter) UNIT=sweep ;; scout) UNIT=sweep-scout ;; *) echo "role must be hunter or scout"; exit 1 ;; esac
 SSH="ssh -o StrictHostKeyChecking=accept-new $HOST"
-# Non-root logins (e.g. Google Cloud) need sudo on the server.
-S=""; [ "${HOST%%@*}" = root ] || S="sudo"
+S=""; [ "${HOST%%@*}" = root ] || S="sudo"   # non-root logins (Google Cloud) need sudo
+BUCKET=${SWEEP_BUCKET:-$(sed -n 's/^SWEEP_BUCKET=//p' .env 2>/dev/null || true)}
 
-echo "==> server setup"
+echo "==> [$ROLE] server setup"
 SETUP_OUT=$($SSH "$S bash -s" < deploy/setup.sh)
 PREFIX=$(sed -n 's/^SETUP_IPV6_PREFIX=//p' <<<"$SETUP_OUT")
 echo "    IPv6 block: ${PREFIX:-none found (rotation off)}"
@@ -26,40 +35,65 @@ esac
 mkdir -p build
 GOOS=linux GOARCH=$ARCH CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o build/sweep-linux .
 
-echo "==> upload"
-STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/data"
+echo "==> stage"
+STAGE=$(mktemp -d); DATA=$(mktemp -d)
+trap 'rm -rf "$STAGE" "$DATA"' EXIT
 cp build/sweep-linux "$STAGE/sweep"
-cp targets.txt "$STAGE/"
-# .env: local secrets + the server's IPv6 block for rotation.
-grep -v '^SWEEP_IPV6_PREFIX=' .env > "$STAGE/.env" || true
+cp "deploy/$UNIT.service" "$STAGE/$UNIT.service"
+
+# .env: secrets the role needs + server-specific settings.
+if [ "$ROLE" = scout ]; then
+  grep -E '^(TG_BOT_TOKEN|TG_CHAT_ID)=' .env > "$STAGE/.env" || true   # alerts only, no Telegram login
+else
+  grep -vE '^(SWEEP_IPV6_PREFIX|SWEEP_BUCKET)=' .env > "$STAGE/.env" || true
+fi
 [ -n "$PREFIX" ] && echo "SWEEP_IPV6_PREFIX=$PREFIX" >> "$STAGE/.env"
-# Server speed profile (override by putting SWEEP_WATCH_ARGS in your local .env).
-if ! grep -q '^SWEEP_WATCH_ARGS=' "$STAGE/.env"; then
-  if [ -n "$PREFIX" ]; then   # IPv6 rotation: start at 120/min, let it climb to 1200/min
+[ -n "$BUCKET" ] && echo "SWEEP_BUCKET=$BUCKET" >> "$STAGE/.env"
+if [ "$ROLE" = hunter ] && ! grep -q '^SWEEP_WATCH_ARGS=' "$STAGE/.env"; then
+  if [ -n "$PREFIX" ]; then   # IPv6 rotation: start at 120/min, climb to 1200/min
     echo 'SWEEP_WATCH_ARGS=-per-min 120 -max-per-min 1200 -c 32 -every hot=30s,warm=10m,cold=2h -max-tg-per-hour 30 -recheck-every 10s' >> "$STAGE/.env"
-  else                        # single IP: stay polite
+  else
     echo 'SWEEP_WATCH_ARGS=-per-min 20 -max-per-min 40 -c 4 -max-tg-per-hour 30' >> "$STAGE/.env"
   fi
 fi
-for f in huntable.txt unhuntable.txt watchlist.txt ranked.tsv verified.tsv state.json holders.json claimed.txt profiles.json freq.tsv recheck.json tg.session; do
-  [ -f "data/$f" ] && cp "data/$f" "$STAGE/data/"
-done
-[ -d data/pool ] && mkdir -p "$STAGE/data/pool" && cp data/pool/*.txt data/pool/*.tsv "$STAGE/data/pool/" 2>/dev/null || true
+if [ "$ROLE" = scout ] && ! grep -q '^SWEEP_SCOUT_ARGS=' "$STAGE/.env"; then
+  if [ -n "$PREFIX" ]; then
+    echo 'SWEEP_SCOUT_ARGS=-per-min 300 -max-per-min 3000 -c 48' >> "$STAGE/.env"
+  else
+    echo 'SWEEP_SCOUT_ARGS=-per-min 20 -max-per-min 40 -c 4' >> "$STAGE/.env"
+  fi
+fi
 
-$SSH "$S systemctl stop sweep 2>/dev/null || true"
-tar -C "$STAGE" -czf - . | $SSH "$S tar -C /opt/sweep -xzf - && $S chown -R sweep:sweep /opt/sweep && $S chmod 600 /opt/sweep/.env /opt/sweep/data/tg.session; $S chmod 755 /opt/sweep/sweep"
-scp -q deploy/sweep.service "$HOST:/tmp/sweep.service"
-$SSH "$S mv /tmp/sweep.service /etc/systemd/system/sweep.service && $S chown root:root /etc/systemd/system/sweep.service"
+# Data (uploaded only if missing on the server).
+mkdir -p "$DATA/data/pool" "$DATA/data/scout"
+cp targets.txt "$DATA/"
+cp data/pool/targets.txt data/pool/meta.tsv "$DATA/data/pool/" 2>/dev/null || true
+cp data/freq.tsv "$DATA/data/" 2>/dev/null || true
+if [ "$ROLE" = hunter ]; then
+  for f in huntable.txt unhuntable.txt watchlist.txt ranked.tsv verified.tsv state.json holders.json claimed.txt profiles.json recheck.json tg.session; do
+    [ -f "data/$f" ] && cp "data/$f" "$DATA/data/"
+  done
+  cp data/pool/huntable.txt data/pool/unhuntable.txt "$DATA/data/pool/" 2>/dev/null || true
+else
+  cp data/scout/pool-*.txt data/scout/pool-meta.tsv "$DATA/data/scout/"
+  cp data/profiles.json "$DATA/data/" 2>/dev/null || true   # warm rank cache
+fi
+
+echo "==> upload"
+$SSH "$S systemctl stop $UNIT 2>/dev/null || true"
+tar --no-xattrs -C "$STAGE" -czf - . | $SSH "$S mkdir -p /opt/sweep && $S tar -C /opt/sweep -xzf - && $S mv /opt/sweep/$UNIT.service /etc/systemd/system/$UNIT.service && $S chown root:root /etc/systemd/system/$UNIT.service"
+tar --no-xattrs -C "$DATA" -czf - . | $SSH "$S tar -C /opt/sweep --skip-old-files -xzf -"
+$SSH "$S chown -R sweep:sweep /opt/sweep && $S chmod 600 /opt/sweep/.env; $S chmod 600 /opt/sweep/data/tg.session 2>/dev/null; $S chmod 755 /opt/sweep/sweep"
 
 echo "==> start"
-$SSH "$S systemctl daemon-reload && $S systemctl enable --now sweep && sleep 4 && $S systemctl --no-pager --lines=8 status sweep"
+$SSH "$S systemctl daemon-reload && $S systemctl enable --now $UNIT && sleep 4 && $S systemctl --no-pager --lines=8 status $UNIT"
 
 cat <<EOF
 
-deployed. useful commands:
-  live log:    ssh $HOST $S journalctl -u sweep -f
-  live stats:  ssh $HOST $S cat /opt/sweep/data/stats.txt
-  restart:     ssh $HOST $S systemctl restart sweep
+[$ROLE] deployed. useful commands:
+  live log:    ssh $HOST $S journalctl -u $UNIT -f
+  rotation:    ssh $HOST "cd /opt/sweep && sudo -u sweep ./sweep iptest"
+  restart:     ssh $HOST $S systemctl restart $UNIT
 EOF
+[ "$ROLE" = hunter ] && echo "  live stats:  ssh $HOST $S cat /opt/sweep/data/stats.txt"
+true

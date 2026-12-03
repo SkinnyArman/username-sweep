@@ -1,0 +1,23 @@
+[Unit]
+Description=sweep scout: classify candidate pools, rank, publish watchlist to the bucket
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sweep
+Group=sweep
+WorkingDirectory=/opt/sweep
+ExecStartPre=+/bin/sh -c 'p=$(sed -n "s/^SWEEP_IPV6_PREFIX=//p" /opt/sweep/.env); [ -z "$p" ] || ip -6 route replace local "$p" dev lo'
+EnvironmentFile=/opt/sweep/.env
+ExecStart=/opt/sweep/sweep scout $SWEEP_SCOUT_ARGS
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/sweep
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
