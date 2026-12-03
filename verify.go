@@ -90,15 +90,47 @@ func verify(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	runErr := tgx.Run(ctx, cfg, false, func(ctx context.Context, api *tg.Client) error {
-		for i, r := range todo {
+	// Reconnect and resume if the connection drops mid-run (gotd ends Run quietly then).
+	var runErr error
+	for attempt := 1; ; attempt++ {
+		runErr = verifyBatch(ctx, cfg, &todo, logf, *delay, *maxWait)
+		if runErr != nil || len(todo) == 0 || ctx.Err() != nil {
+			break
+		}
+		if attempt == 5 {
+			runErr = fmt.Errorf("connection kept dropping; %d left (rerun to resume)", len(todo))
+			break
+		}
+		fmt.Fprintf(os.Stderr, "  connection dropped with %d left; reconnecting (attempt %d)\n", len(todo), attempt+1)
+		if !sleep(ctx, 5*time.Second) {
+			break
+		}
+	}
+	if err := applyVerdicts(*dir, *logPath); err != nil {
+		fatal(err)
+	}
+	if runErr != nil {
+		fatal(runErr)
+	}
+	if ctx.Err() != nil {
+		fatal(fmt.Errorf("interrupted; %d left (rerun to resume)", len(todo)))
+	}
+}
+
+// verifyBatch checks names from *todo, removing each one as its verdict is logged.
+func verifyBatch(ctx context.Context, cfg tgx.Config, todo *[][]string, logf *os.File, delay, maxWait time.Duration) error {
+	return tgx.Run(ctx, cfg, false, func(ctx context.Context, api *tg.Client) error {
+		total := len(*todo)
+		for i := 0; len(*todo) > 0; i++ {
+			r := (*todo)[0]
 			name, tier := r[0], col(r, 1)
 			var v tgx.Verdict
+			var err error
 			for {
 				v, err = tgx.CheckUsername(ctx, api, name)
 				var fw tgx.FloodWaitError
 				if errors.As(err, &fw) {
-					if fw.Wait > *maxWait {
+					if fw.Wait > maxWait {
 						return fmt.Errorf("stopping: Telegram asked to wait %s (progress saved; rerun later to resume)", fw.Wait)
 					}
 					fmt.Fprintf(os.Stderr, "  flood wait %s, sleeping\n", fw.Wait)
@@ -110,22 +142,20 @@ func verify(args []string) {
 				break
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil // connection closed under us; caller reconnects
+				}
 				return fmt.Errorf("%s: %w", name, err)
 			}
 			fmt.Fprintf(logf, "%s\t%s\t%s\t%s\n", name, tier, v, time.Now().UTC().Format(time.RFC3339))
-			fmt.Fprintf(os.Stderr, "  [%d/%d] %-14s %s\n", i+1, len(todo), name, v)
-			if i < len(todo)-1 && !sleep(ctx, *delay+time.Duration(rand.Int64N(int64(*delay)/2+1))) {
-				return ctx.Err()
+			*todo = (*todo)[1:]
+			fmt.Fprintf(os.Stderr, "  [%d/%d] %-14s %s\n", i+1, total, name, v)
+			if len(*todo) > 0 && !sleep(ctx, delay+time.Duration(rand.Int64N(int64(delay)/2+1))) {
+				return nil
 			}
 		}
 		return nil
 	})
-	if err := applyVerdicts(*dir, *logPath); err != nil {
-		fatal(err)
-	}
-	if runErr != nil {
-		fatal(runErr)
-	}
 }
 
 // applyVerdicts moves names Telegram says are reserved/collectible into unhuntable.txt,
@@ -153,6 +183,9 @@ func applyVerdicts(dir, logPath string) error {
 		v, ok := verdict[r[0]]
 		if !ok {
 			keep = append(keep, r)
+			if col(r, 2) == "free_now" { // not verified yet: stays on the to-verify list
+				free = append(free, r)
+			}
 			continue
 		}
 		counts[v]++
