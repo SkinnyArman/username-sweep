@@ -31,7 +31,27 @@ type Name struct {
 	Changes    int       `json:"changes"`
 	LastChange time.Time `json:"last_change,omitempty"`
 	Errors     int       `json:"errors"`
+	// Hidden: t.me shows nothing but Telegram says occupied (deleted/banned/hidden holder).
+	Hidden      bool      `json:"hidden,omitempty"`
+	AuthorityAt time.Time `json:"authority_at,omitempty"`
 }
+
+// Outcome is what the authority (a logged-in Telegram session) decided about a suspected drop.
+type Outcome int
+
+const (
+	OutClaimed    Outcome = iota // we now own it
+	OutFree                      // free but not claimed (claiming off, cap hit, no slots...)
+	OutOccupied                  // Telegram says someone still holds it
+	OutUnhuntable                // reserved / Fragment-only
+	OutError
+)
+
+// Authority checks (and possibly claims) a name with Telegram itself.
+type Authority func(ctx context.Context, name, tier string) (Outcome, string)
+
+// HiddenRecheck is how often a hidden-holder name may be re-asked to Telegram.
+const HiddenRecheck = 6 * time.Hour
 
 // Event is something worth telling a human about.
 type Event struct {
@@ -43,14 +63,23 @@ type Event struct {
 }
 
 type Config struct {
-	DataDir       string
-	Intervals     map[string]time.Duration // per tier; missing tier -> DefaultEvery
-	DefaultEvery  time.Duration
-	PerMinute     float64 // max HTTP requests per minute (all kinds)
-	Workers       int
-	ConfirmAfter  time.Duration // wait before re-checking a suspected drop
-	OnEvent       func(context.Context, Event)
-	Logf          func(format string, args ...any)
+	DataDir      string
+	ListFile     string                   // names to watch (name<TAB>tier<TAB>status); default DataDir/huntable.txt
+	Intervals    map[string]time.Duration // per tier; missing tier -> DefaultEvery
+	DefaultEvery time.Duration
+	PerMinute    float64 // max HTTP requests per minute (all kinds)
+	Workers      int
+	ConfirmAfter time.Duration // wait before re-checking a suspected drop (no-authority mode)
+	Authority    Authority     // optional: ask Telegram immediately instead of t.me+Fragment re-checks
+	OnEvent      func(context.Context, Event)
+	Logf         func(format string, args ...any)
+
+	MaxPerMinute float64                       // adaptive rate may climb up to this (0 = stay at PerMinute)
+	Journal      *Journal                      // structured jsonl log (optional)
+	OnAlert      func(context.Context, string) // health alerts + daily digest (optional)
+	ExtraHealth  func() map[string]string      // extra health conditions (e.g. telegram session)
+	DigestHour   int                           // UTC hour for the daily digest
+	DigestExtra  func() string                 // extra digest lines
 }
 
 type Watcher struct {
@@ -65,15 +94,22 @@ type Watcher struct {
 	stats   struct{ checks, errors, rateLimited, events int }
 	recent  []Event
 	paused  time.Time // global pause until (after repeated 429s)
+
+	met         metrics
+	lastLimited time.Time
+	limitedAt   float64 // req/s when we last got limited
+	alerted     map[string]time.Time
+	allEvents   []Event // last 24h, for the digest
 }
 
 func New(cfg Config, c *check.Client) *Watcher {
 	return &Watcher{
-		cfg:   cfg,
-		c:     c,
-		lim:   rate.NewLimiter(rate.Limit(cfg.PerMinute/60), 2),
-		names: map[string]*Name{},
-		wake:  make(chan struct{}, 1),
+		cfg:     cfg,
+		c:       c,
+		lim:     rate.NewLimiter(rate.Limit(cfg.PerMinute/60), 2),
+		names:   map[string]*Name{},
+		wake:    make(chan struct{}, 1),
+		alerted: map[string]time.Time{},
 	}
 }
 
@@ -97,7 +133,7 @@ func (w *Watcher) Load() error {
 			saved[n.Name] = n
 		}
 	}
-	rows, err := readTSV(filepath.Join(w.cfg.DataDir, "huntable.txt"))
+	rows, err := readTSV(w.listPath())
 	if err != nil {
 		return err
 	}
@@ -150,6 +186,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 		}()
 	}
 	go w.housekeeping(ctx)
+	go w.opsLoop(ctx)
 
 	defer func() { close(jobs); wg.Wait(); w.save() }()
 	for {
@@ -176,6 +213,9 @@ func (w *Watcher) Run(ctx context.Context) error {
 		}
 		w.mu.Lock()
 		it := heap.Pop(&w.q).(*item)
+		if lag := time.Since(it.due); lag > 0 {
+			w.met.add(func(m *minute) { m.maxLag = max(m.maxLag, lag) })
+		}
 		n, ok := w.names[it.name]
 		if ok {
 			heap.Push(&w.q, &item{name: it.name, due: time.Now().Add(w.every(n.Tier))})
@@ -219,19 +259,43 @@ func (w *Watcher) tme(ctx context.Context, name string) (bool, error) {
 }
 
 func (w *Watcher) onRateLimited() {
+	w.met.add(func(m *minute) { m.limited++ })
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.stats.rateLimited++
-	w.paused = time.Now().Add(2 * time.Minute)
-	// Back off 20%; housekeeping slowly restores the configured rate.
-	w.lim.SetLimit(w.lim.Limit() * 0.8)
-	w.cfg.Logf("rate limited by t.me: pausing 2m, rate now %.1f/min", float64(w.lim.Limit())*60)
+	if time.Since(w.lastLimited) < 30*time.Second {
+		return // one burst of 429s = one backoff
+	}
+	w.lastLimited = time.Now()
+	w.limitedAt = float64(w.lim.Limit())
+	w.paused = time.Now().Add(time.Minute)
+	// Back off 30%; adapt() climbs again after 5 quiet minutes, capped below this rate for 1h.
+	w.lim.SetLimit(w.lim.Limit() * 0.7)
+	w.cfg.Logf("rate limited by t.me at %.0f/min: cooling down 60s, rate now %.0f/min", w.limitedAt*60, float64(w.lim.Limit())*60)
+	w.cfg.Journal.Write("ratelimit", map[string]any{"at_per_min": w.limitedAt * 60, "now_per_min": float64(w.lim.Limit()) * 60})
 }
 
 func (w *Watcher) checkOne(ctx context.Context, name string) {
+	start := time.Now()
 	occ, err := w.tme(ctx, name)
 	if ctx.Err() != nil {
 		return
+	}
+	ms := time.Since(start).Milliseconds()
+	w.met.add(func(m *minute) {
+		m.checks++
+		if err != nil {
+			m.errors++
+		} else {
+			m.ok++
+		}
+	})
+	if w.cfg.Journal != nil {
+		f := map[string]any{"name": name, "occupied": occ, "ms": ms}
+		if err != nil {
+			f["err"] = err.Error()
+		}
+		w.cfg.Journal.Write("check", f)
 	}
 	w.mu.Lock()
 	n, ok := w.names[name]
@@ -266,8 +330,12 @@ func (w *Watcher) checkOne(ctx context.Context, name string) {
 	}
 }
 
-// confirmDrop re-checks t.me after a delay, then asks Fragment, before alerting.
+// confirmDrop decides whether a held name that looks empty on t.me really dropped.
 func (w *Watcher) confirmDrop(ctx context.Context, name, tier string) {
+	if w.cfg.Authority != nil {
+		w.askAuthority(ctx, name, tier)
+		return
+	}
 	select {
 	case <-ctx.Done():
 		return
@@ -305,11 +373,57 @@ func (w *Watcher) confirmDrop(ctx context.Context, name, tier string) {
 	w.emit(ctx, Event{Name: name, Tier: tier, Kind: "DROPPED", Detail: "t.me empty twice, not on Fragment as NFT"})
 }
 
+// askAuthority: one Telegram call right away (fastest path to a claim).
+func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
+	w.mu.Lock()
+	n, ok := w.names[name]
+	if !ok || (n.Hidden && time.Since(n.AuthorityAt) < HiddenRecheck) {
+		w.mu.Unlock()
+		return
+	}
+	n.AuthorityAt = time.Now()
+	w.mu.Unlock()
+
+	out, detail := w.cfg.Authority(ctx, name, tier)
+
+	w.mu.Lock()
+	n, ok = w.names[name]
+	if ok {
+		switch out {
+		case OutClaimed, OutUnhuntable:
+			delete(w.names, name) // ours now / never claimable: stop watching
+		case OutFree:
+			n.Occupied, n.Hidden, n.Changes, n.LastChange = false, false, n.Changes+1, time.Now()
+		case OutOccupied:
+			n.Hidden = true // t.me empty but held: re-ask at most every HiddenRecheck
+		}
+	}
+	w.mu.Unlock()
+
+	switch out {
+	case OutClaimed:
+		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "CLAIMED", Detail: detail})
+	case OutFree:
+		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "DROPPED", Detail: detail})
+	case OutUnhuntable:
+		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "UNHUNTABLE", Detail: detail})
+	case OutOccupied:
+		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "FALSE_ALARM", Detail: detail})
+	default:
+		w.cfg.Logf("authority %s: %s", name, detail)
+	}
+}
+
 func (w *Watcher) emit(ctx context.Context, e Event) {
 	e.Time = time.Now().UTC()
 	w.mu.Lock()
 	w.stats.events++
 	w.recent = append(w.recent, e)
+	w.allEvents = append(w.allEvents, e)
+	if cut := time.Now().Add(-24 * time.Hour); len(w.allEvents) > 0 && w.allEvents[0].Time.Before(cut) {
+		i := sort.Search(len(w.allEvents), func(i int) bool { return w.allEvents[i].Time.After(cut) })
+		w.allEvents = w.allEvents[i:]
+	}
 	if len(w.recent) > 50 {
 		w.recent = w.recent[len(w.recent)-50:]
 	}
@@ -319,6 +433,7 @@ func (w *Watcher) emit(ctx context.Context, e Event) {
 		f.Close()
 	}
 	w.cfg.Logf("%s @%s (%s) %s", e.Kind, e.Name, e.Tier, e.Detail)
+	w.cfg.Journal.Write("event", map[string]any{"event": e.Kind, "name": e.Name, "bucket": e.Tier, "detail": e.Detail})
 	if w.cfg.OnEvent != nil {
 		w.cfg.OnEvent(ctx, e)
 	}
@@ -329,7 +444,7 @@ func (w *Watcher) housekeeping(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	var lastMod time.Time
-	if fi, err := os.Stat(filepath.Join(w.cfg.DataDir, "huntable.txt")); err == nil {
+	if fi, err := os.Stat(w.listPath()); err == nil {
 		lastMod = fi.ModTime()
 	}
 	for {
@@ -339,7 +454,7 @@ func (w *Watcher) housekeeping(ctx context.Context) {
 		case <-t.C:
 		}
 		w.save()
-		if fi, err := os.Stat(filepath.Join(w.cfg.DataDir, "huntable.txt")); err == nil && fi.ModTime().After(lastMod) {
+		if fi, err := os.Stat(w.listPath()); err == nil && fi.ModTime().After(lastMod) {
 			lastMod = fi.ModTime()
 			if err := w.Load(); err != nil {
 				w.cfg.Logf("reload huntable.txt: %v", err)
@@ -351,13 +466,14 @@ func (w *Watcher) housekeeping(ctx context.Context) {
 				}
 			}
 		}
-		w.mu.Lock()
-		target := rate.Limit(w.cfg.PerMinute / 60)
-		if l := w.lim.Limit(); l < target && time.Now().After(w.paused.Add(10*time.Minute)) {
-			w.lim.SetLimit(min(target, l*1.05))
-		}
-		w.mu.Unlock()
 	}
+}
+
+func (w *Watcher) listPath() string {
+	if w.cfg.ListFile != "" {
+		return w.cfg.ListFile
+	}
+	return filepath.Join(w.cfg.DataDir, "huntable.txt")
 }
 
 func (w *Watcher) statePath() string { return filepath.Join(w.cfg.DataDir, "state.json") }
