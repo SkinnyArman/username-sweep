@@ -4,6 +4,7 @@ package check
 import (
 	"context"
 	crand "crypto/rand"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -53,7 +54,12 @@ func NewRotatingClient(prefix string) (*Client, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.DisableKeepAlives = true // one connection (and so one source IP) per request
+	// Speak HTTP/1.1 only, and say so in TLS ALPN. (Cloning DefaultTransport keeps "h2" in
+	// NextProtos; with a custom dialer the server then answers in HTTP/2 frames that the
+	// HTTP/1 client can't parse.)
 	tr.ForceAttemptHTTP2 = false
+	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 		d := net.Dialer{Timeout: 10 * time.Second, LocalAddr: &net.TCPAddr{IP: randomIn(ipnet)}}
 		return d.DialContext(ctx, "tcp6", addr)
