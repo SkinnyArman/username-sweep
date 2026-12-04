@@ -50,8 +50,8 @@ fi
 [ -n "$PREFIX" ] && echo "SWEEP_IPV6_PREFIX=$PREFIX" >> "$STAGE/.env"
 [ -n "$BUCKET" ] && echo "SWEEP_BUCKET=$BUCKET" >> "$STAGE/.env"
 if [ "$ROLE" = hunter ] && ! grep -q '^SWEEP_WATCH_ARGS=' "$STAGE/.env"; then
-  if [ -n "$PREFIX" ]; then   # IPv6 rotation: start at 120/min, climb to 1200/min
-    echo 'SWEEP_WATCH_ARGS=-per-min 120 -max-per-min 1200 -c 32 -every hot=30s,warm=10m,cold=2h -max-tg-per-hour 30 -recheck-every 10s' >> "$STAGE/.env"
+  if [ -n "$PREFIX" ]; then   # IPv6 rotation: start at 600/min, climb to 1200/min
+    echo 'SWEEP_WATCH_ARGS=-per-min 600 -max-per-min 1200 -c 32 -every hot=30s,warm=10m,cold=2h -max-tg-per-hour 30 -recheck-every 10s' >> "$STAGE/.env"
   else
     echo 'SWEEP_WATCH_ARGS=-per-min 20 -max-per-min 40 -c 4 -max-tg-per-hour 30' >> "$STAGE/.env"
   fi
