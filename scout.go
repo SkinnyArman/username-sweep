@@ -63,6 +63,8 @@ func scoutCmd(args []string) {
 		fatal(err)
 	}
 	logger.Printf("scout: %d candidates, %d already classified", len(cands), len(sc.latest))
+	bot.Send(ctx, fmt.Sprintf("🛰 scout started on the server: %s candidates, %s already classified. Classifying + ranking nonstop; you'll get a message after each ranking (max every 6h) and each finished pass.",
+		commaInt(len(cands)), commaInt(len(sc.latest))))
 
 	go sc.publishLoop(ctx, *publishEvery)
 	for ctx.Err() == nil {
@@ -95,6 +97,7 @@ type scout struct {
 	f      *os.File
 
 	checked, errs, limited atomic.Int64
+	lastRankMsg            time.Time
 	dayMu                  sync.Mutex
 	day                    string
 	today                  int
@@ -259,6 +262,10 @@ feed:
 	close(jobs)
 	wg.Wait()
 	s.logger.Printf("scout pass done: %d in %s", len(todo), time.Since(start).Round(time.Second))
+	if ctx.Err() == nil {
+		s.bot.Send(ctx, fmt.Sprintf("🛰 classify pass finished: %s names in %s (%d errors, %d rate-limits). Errors get retried next pass.",
+			commaInt(len(todo)), time.Since(start).Round(time.Minute), s.errs.Load(), s.limited.Load()))
+	}
 	return len(todo)
 }
 
@@ -322,6 +329,11 @@ func (s *scout) publish(ctx context.Context) error {
 	}
 	s.logger.Printf("ranked %d held names in %s (unverified %d, unhuntable %d)",
 		counts["held"], time.Since(start).Round(time.Second), counts["unverified"], counts["unhuntable"])
+	if time.Since(s.lastRankMsg) > 6*time.Hour {
+		s.lastRankMsg = time.Now()
+		s.bot.Send(ctx, fmt.Sprintf("📈 ranking done: %s classified · %s huntable (held) · %s to verify · %s unhuntable. Watchlist published to the hunter.",
+			commaInt(len(s.latest)), commaInt(counts["held"]), commaInt(counts["unverified"]), commaInt(counts["unhuntable"])))
+	}
 
 	if s.bucket == nil {
 		return nil
@@ -341,4 +353,12 @@ func (s *scout) publish(ctx context.Context) error {
 	status := fmt.Sprintf("day=%s\nchecked_today=%d\nclassified=%d\nheld=%d\nto_verify=%d\nunhuntable=%d\nupdated=%s\n",
 		day, today, len(s.latest), counts["held"], counts["unverified"], counts["unhuntable"], time.Now().UTC().Format(time.RFC3339))
 	return s.bucket.Put(ctx, "scout-status.txt", []byte(status))
+}
+
+func commaInt(n int) string {
+	s := fmt.Sprint(n)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
 }
