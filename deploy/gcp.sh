@@ -2,6 +2,7 @@
 # Provision sweep on Google Cloud and deploy both roles:
 #   deploy/gcp.sh            # shows the plan + cost, asks before creating anything
 #   deploy/gcp.sh -y         # no prompt
+#   DEPLOY_ROLES=scout deploy/gcp.sh -y   # deploy only some roles
 #
 # Creates (if missing): a dual-stack VPC + subnet (IPv6), SSH firewall rule, a Cloud
 # Storage bucket, and two VMs (sweep-hunter, sweep-scout) with an external IPv6 /96 each.
@@ -75,9 +76,10 @@ for vm in "${VMS[@]}"; do
   echo
 done
 
-echo "==> deploy"
-SWEEP_BUCKET=$BUCKET deploy/deploy.sh "$SSH_USER@$(ip_of sweep-scout)" scout
-SWEEP_BUCKET=$BUCKET deploy/deploy.sh "$SSH_USER@$(ip_of sweep-hunter)" hunter
+echo "==> deploy (${DEPLOY_ROLES:-scout hunter})"
+for role in ${DEPLOY_ROLES:-scout hunter}; do
+  SWEEP_BUCKET=$BUCKET deploy/deploy.sh "$SSH_USER@$(ip_of sweep-$role)" "$role"
+done
 
 cat <<EOF
 
