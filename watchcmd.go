@@ -152,12 +152,11 @@ func watchCmd(args []string) {
 		Authority:    authority,
 		Logf:         logger.Printf,
 		OnEvent: func(ctx context.Context, e watch.Event) {
-			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢", "BECAME_NFT": "💎", "CLAIMED_BY_SOMEONE": "⚪"}[e.Kind]
-			if icon == "" {
-				return // FALSE_ALARM / UNHUNTABLE: log only
-			}
-			msg := fmt.Sprintf("%s %s  @%s  [%s]\n%s\nhttps://t.me/%s", icon, e.Kind, e.Name, e.Tier, e.Detail, e.Name)
-			if err := bot.Send(ctx, msg); err != nil {
+			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢"}[e.Kind]
+			if icon == "" || (e.Kind == "DROPPED" && !strings.Contains(e.Detail, "FREE")) {
+				// Only things you can act on reach the bot: our claims, and names Telegram
+				// itself says are free. Everything else is in events.log and the daily report.
+			} else if err := bot.Send(ctx, fmt.Sprintf("%s %s  @%s  [%s]\n%s\nhttps://t.me/%s", icon, e.Kind, e.Name, e.Tier, e.Detail, e.Name)); err != nil {
 				logger.Printf("bot: %v", err)
 			}
 			if e.Kind == "CLAIMED" {
