@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata" // report timezone works on minimal servers too
 
 	"usernamesweep/internal/check"
 	"usernamesweep/internal/env"

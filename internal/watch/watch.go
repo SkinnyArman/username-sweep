@@ -74,12 +74,14 @@ type Config struct {
 	OnEvent      func(context.Context, Event)
 	Logf         func(format string, args ...any)
 
-	MaxPerMinute float64                       // adaptive rate may climb up to this (0 = stay at PerMinute)
-	Journal      *Journal                      // structured jsonl log (optional)
-	OnAlert      func(context.Context, string) // health alerts + daily digest (optional)
-	ExtraHealth  func() map[string]string      // extra health conditions (e.g. telegram session)
-	DigestHour   int                           // UTC hour for the daily digest
-	DigestExtra  func() string                 // extra digest lines
+	MaxPerMinute     float64                       // adaptive rate may climb up to this (0 = stay at PerMinute)
+	Journal          *Journal                      // structured jsonl log (optional)
+	OnAlert          func(context.Context, string) // health alerts + daily digest (optional)
+	ExtraHealth      func() map[string]string      // extra health conditions (e.g. telegram session)
+	ReportLoc        *time.Location                // timezone for the end-of-day report (default UTC)
+	ReportAt         time.Duration                 // time after local midnight to send it (e.g. 23h30m)
+	ScoutChecksToday func() int                    // scout's checks today, added to the report
+	DigestExtra      func() string                 // extra digest lines
 }
 
 type Watcher struct {
@@ -114,10 +116,13 @@ func New(cfg Config, c *check.Client) *Watcher {
 }
 
 func (w *Watcher) every(tier string) time.Duration {
-	if d, ok := w.cfg.Intervals[tier]; ok {
+	if d, ok := w.cfg.Intervals[tier]; ok && d > 0 {
 		return d
 	}
-	return w.cfg.DefaultEvery
+	if w.cfg.DefaultEvery > 0 {
+		return w.cfg.DefaultEvery
+	}
+	return 2 * time.Hour
 }
 
 // Load reads huntable.txt and the saved state. Names keep their last-seen state across
@@ -166,6 +171,9 @@ func (w *Watcher) Load() error {
 }
 
 func stagger(name string, every time.Duration) time.Duration {
+	if every <= 0 {
+		return 0
+	}
 	h := fnv.New32a()
 	h.Write([]byte(name))
 	return time.Duration(uint64(h.Sum32()) % uint64(every))
@@ -413,6 +421,10 @@ func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 		w.cfg.Logf("authority %s: %s", name, detail)
 	}
 }
+
+// Emit records an event from outside the watch loop (e.g. the reserved re-check) so it
+// shows up in alerts, events.log and the daily report.
+func (w *Watcher) Emit(ctx context.Context, e Event) { w.emit(ctx, e) }
 
 func (w *Watcher) emit(ctx context.Context, e Event) {
 	e.Time = time.Now().UTC()

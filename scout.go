@@ -95,6 +95,22 @@ type scout struct {
 	f      *os.File
 
 	checked, errs, limited atomic.Int64
+	dayMu                  sync.Mutex
+	day                    string
+	today                  int
+}
+
+var berlin, _ = time.LoadLocation("Europe/Berlin")
+
+// countToday tallies classify attempts per Berlin calendar day for the daily report.
+func (s *scout) countToday() {
+	d := time.Now().In(berlin).Format("2006-01-02")
+	s.dayMu.Lock()
+	if d != s.day {
+		s.day, s.today = d, 0
+	}
+	s.today++
+	s.dayMu.Unlock()
 }
 
 // db line: name, category, huntable(1/0), status, RFC3339 time
@@ -220,6 +236,7 @@ func (s *scout) pass(ctx context.Context, cands []targets.Target, stale time.Dur
 			for t := range jobs {
 				r := classifyOne(ctx, c, wait, t)
 				s.checked.Add(1)
+				s.countToday()
 				if r.Err != nil {
 					s.errs.Add(1)
 					if errors.Is(r.Err, check.ErrRateLimited) {
@@ -318,7 +335,10 @@ func (s *scout) publish(ctx context.Context) error {
 			return err
 		}
 	}
-	summary := fmt.Sprintf("scout %s: classified %d · held %d · to-verify %d · unhuntable %d",
-		time.Now().UTC().Format(time.RFC3339), len(s.latest), counts["held"], counts["unverified"], counts["unhuntable"])
-	return s.bucket.Put(ctx, "scout-status.txt", []byte(summary+"\n"))
+	s.dayMu.Lock()
+	day, today := s.day, s.today
+	s.dayMu.Unlock()
+	status := fmt.Sprintf("day=%s\nchecked_today=%d\nclassified=%d\nheld=%d\nto_verify=%d\nunhuntable=%d\nupdated=%s\n",
+		day, today, len(s.latest), counts["held"], counts["unverified"], counts["unhuntable"], time.Now().UTC().Format(time.RFC3339))
+	return s.bucket.Put(ctx, "scout-status.txt", []byte(status))
 }

@@ -34,7 +34,8 @@ func watchCmd(args []string) {
 	maxClaims := fs.Int("max-claims-day", 0, "auto-claim cap per 24h (0 = no cap)")
 	maxAsks := fs.Int("max-tg-per-hour", 20, "cap on Telegram check/claim calls per hour (protects the account)")
 	maxPerMin := fs.Float64("max-per-min", 0, "adaptive rate may climb up to this many req/min (0 = fixed at -per-min)")
-	digestHour := fs.Int("digest-hour", 5, "UTC hour for the daily digest to the bot (5 = 08:30 Tehran)")
+	reportAt := fs.String("report-at", "23:30", "local time for the end-of-day report to the bot")
+	tz := fs.String("tz", "Europe/Berlin", "timezone for the report")
 	logsKeep := fs.Int("logs-keep", 7, "days of structured logs to keep in data/logs")
 	rankEvery := fs.Duration("rank-every", 24*time.Hour, "re-rank the list this often (0 = never)")
 	rankArgs := fs.String("rank-args", "-rps 2 -hot 200 -warm 1500", "flags for the periodic `sweep rank`")
@@ -103,13 +104,24 @@ func watchCmd(args []string) {
 		}
 	}
 	logger.Printf("watch list: %s", *list)
+	loc, err := time.LoadLocation(*tz)
+	if err != nil {
+		fatal(fmt.Errorf("bad -tz: %w", err))
+	}
+	rt, err := time.Parse("15:04", *reportAt)
+	if err != nil {
+		fatal(fmt.Errorf("bad -report-at (want HH:MM): %w", err))
+	}
+	at := time.Duration(rt.Hour())*time.Hour + time.Duration(rt.Minute())*time.Minute
 	journal := &watch.Journal{Dir: *dir + "/logs", Keep: *logsKeep}
 	defer journal.Close()
 	rc := &recheck{dir: *dir}
 	w := watch.New(watch.Config{
-		MaxPerMinute: *maxPerMin,
-		Journal:      journal,
-		DigestHour:   *digestHour,
+		MaxPerMinute:     *maxPerMin,
+		Journal:          journal,
+		ReportLoc:        loc,
+		ReportAt:         at,
+		ScoutChecksToday: func() int { return scoutChecksToday(*dir+"/scout-status.txt", loc) },
 		OnAlert: func(ctx context.Context, msg string) {
 			if err := bot.Send(ctx, msg); err != nil {
 				logger.Printf("bot: %v", err)
@@ -173,16 +185,8 @@ func watchCmd(args []string) {
 		go rankLoop(ctx, *rankEvery, *rankArgs, journal, logger)
 	}
 	if session != nil && *recheckEvery > 0 {
-		go rc.loop(ctx, *recheckEvery, session, authority, journal, logger, func(ctx context.Context, e watch.Event) {
-			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢"}[e.Kind]
-			if icon == "" {
-				return
-			}
-			bot.Send(ctx, fmt.Sprintf("%s %s  @%s  [was reserved]\n%s\nhttps://t.me/%s", icon, e.Kind, e.Name, e.Detail, e.Name))
-			if e.Kind == "CLAIMED" {
-				appendLine(*dir+"/claimed.txt", fmt.Sprintf("%s\treserved-recheck\t%s", e.Name, time.Now().UTC().Format(time.RFC3339)))
-			}
-		})
+		// Released reserved names go through the watcher's events: alert, claimed.txt, report.
+		go rc.loop(ctx, *recheckEvery, session, authority, journal, logger, w.Emit)
 	}
 	if err := w.Run(ctx); err != nil {
 		fatal(err)
@@ -350,4 +354,26 @@ func appendLine(path, line string) {
 	}
 	defer f.Close()
 	fmt.Fprintln(f, line)
+}
+
+// scoutChecksToday reads the scout's published status (synced from the bucket):
+// lines "day=YYYY-MM-DD" and "checked_today=N". Returns 0 if it's not from today.
+func scoutChecksToday(path string, loc *time.Location) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	day, n := "", 0
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "day="); ok {
+			day = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(l, "checked_today="); ok {
+			fmt.Sscan(v, &n)
+		}
+	}
+	if day != time.Now().In(loc).Format("2006-01-02") {
+		return 0
+	}
+	return n
 }

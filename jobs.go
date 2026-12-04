@@ -203,7 +203,7 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, s *tgx.Session,
 // syncLoop pulls the scout's published lists from the bucket every interval and writes
 // them atomically when they change; the watcher reloads watchlist.txt by itself.
 func syncLoop(ctx context.Context, b *gcs.Client, dir string, every time.Duration, logger *log.Logger, alert func(string)) {
-	files := map[string]string{"watchlist.txt": dir + "/watchlist.txt", "unverified.txt": dir + "/unverified.txt"}
+	files := map[string]string{"watchlist.txt": dir + "/watchlist.txt", "unverified.txt": dir + "/unverified.txt", "scout-status.txt": dir + "/scout-status.txt"}
 	fails := 0
 	for {
 		ok := true

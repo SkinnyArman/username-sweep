@@ -214,54 +214,93 @@ func (w *Watcher) extraHealth() map[string]string {
 	return w.cfg.ExtraHealth()
 }
 
-// ---------- (2) daily digest ----------
+// ---------- (2) end-of-day report ----------
 
-func (w *Watcher) Digest() string {
-	t := w.met.sum(24 * time.Hour)
+// Report summarises the local day so far (midnight in ReportLoc until now).
+func (w *Watcher) Report() string {
+	loc := w.cfg.ReportLoc
+	if loc == nil {
+		loc = time.UTC
+	}
+	now := time.Now().In(loc)
+	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	t := w.met.sum(now.Sub(midnight) + time.Minute)
+
 	w.mu.Lock()
-	kinds := map[string]int{}
-	cut := time.Now().Add(-24 * time.Hour)
+	byKind := map[string][]string{}
 	for _, e := range w.allEvents {
-		if e.Time.After(cut) {
-			kinds[e.Kind]++
+		if e.Time.After(midnight) {
+			byKind[e.Kind] = append(byKind[e.Kind], "@"+e.Name)
 		}
 	}
 	buckets := map[string]int{}
-	hidden := 0
 	for _, n := range w.names {
 		buckets[n.Tier]++
-		if n.Hidden {
-			hidden++
-		}
 	}
 	perMin := float64(w.lim.Limit()) * 60
-	up := time.Since(w.started)
 	w.mu.Unlock()
 
+	scout := 0
+	if w.cfg.ScoutChecksToday != nil {
+		scout = w.cfg.ScoutChecksToday()
+	}
+	list := func(names []string) string {
+		if len(names) == 0 {
+			return ""
+		}
+		if len(names) > 20 {
+			return ": " + strings.Join(names[:20], ", ") + fmt.Sprintf(" +%d more", len(names)-20)
+		}
+		return ": " + strings.Join(names, ", ")
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "📊 sweep daily digest\n")
-	fmt.Fprintf(&b, "uptime %s · checks %d (%d ok, %d errors) · rate-limited %d×\n",
-		up.Round(time.Minute), t.checks, t.ok, t.errors, t.limited)
-	fmt.Fprintf(&b, "speed now %.0f/min · worst lag %s\n", perMin, t.maxLag.Round(time.Second))
-	fmt.Fprintf(&b, "events 24h: claimed %d · dropped %d · taken by others %d · became NFT %d · false alarms %d\n",
-		kinds["CLAIMED"], kinds["DROPPED"], kinds["CLAIMED_BY_SOMEONE"], kinds["BECAME_NFT"], kinds["FALSE_ALARM"])
+	fmt.Fprintf(&b, "📊 Daily report — %s\n\n", now.Format("Mon 2 Jan"))
+	fmt.Fprintf(&b, "🔎 %s checks today", commas(t.checks+scout))
+	if scout > 0 {
+		fmt.Fprintf(&b, " (hunter %s · scout %s)", commas(t.checks), commas(scout))
+	}
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "✅ %d claimed%s\n", len(byKind["CLAIMED"]), list(byKind["CLAIMED"]))
+	fmt.Fprintf(&b, "🟢 %d free but not claimed — sent to you%s\n", len(byKind["DROPPED"]), list(byKind["DROPPED"]))
+	fmt.Fprintf(&b, "⚪ %d taken by someone else first%s\n", len(byKind["CLAIMED_BY_SOMEONE"]), list(byKind["CLAIMED_BY_SOMEONE"]))
+	if n := len(byKind["BECAME_NFT"]); n > 0 {
+		fmt.Fprintf(&b, "💎 %d turned into Fragment NFTs%s\n", n, list(byKind["BECAME_NFT"]))
+	}
+	errPct := 0.0
+	if t.checks > 0 {
+		errPct = 100 * float64(t.errors) / float64(t.checks)
+	}
 	bl := make([]string, 0, len(buckets))
 	for k, v := range buckets {
-		bl = append(bl, fmt.Sprintf("%s %d", k, v))
+		bl = append(bl, fmt.Sprintf("%s %s", k, commas(v)))
 	}
 	sort.Strings(bl)
-	fmt.Fprintf(&b, "watching %s · hidden holders %d", strings.Join(bl, " · "), hidden)
+	fmt.Fprintf(&b, "\nhealth: errors %.1f%% · rate-limited %d× · speed now %.0f/min · worst lag %s\n",
+		errPct, t.limited, perMin, t.maxLag.Round(time.Second))
+	fmt.Fprintf(&b, "watching %s", strings.Join(bl, " · "))
 	if w.cfg.DigestExtra != nil {
 		b.WriteString("\n" + w.cfg.DigestExtra())
 	}
 	return b.String()
 }
 
-// opsLoop runs once a minute: adaptive rate, health, digest at DigestHour (UTC).
+func commas(n int) string {
+	s := fmt.Sprint(n)
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
+}
+
+// opsLoop runs once a minute: adaptive rate, health, and the report at ReportAt local time.
 func (w *Watcher) opsLoop(ctx context.Context) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	lastDigest := ""
+	loc := w.cfg.ReportLoc
+	if loc == nil {
+		loc = time.UTC
+	}
+	lastReport := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -269,12 +308,16 @@ func (w *Watcher) opsLoop(ctx context.Context) {
 		case now := <-t.C:
 			w.adapt()
 			w.health(ctx)
-			u := now.UTC()
-			if day := u.Format("2006-01-02"); u.Hour() == w.cfg.DigestHour && day != lastDigest && w.cfg.OnAlert != nil {
-				lastDigest = day
-				d := w.Digest()
-				w.cfg.Journal.Write("digest", map[string]any{"text": d})
-				w.cfg.OnAlert(ctx, d)
+			l := now.In(loc)
+			sinceMidnight := time.Duration(l.Hour())*time.Hour + time.Duration(l.Minute())*time.Minute
+			if day := l.Format("2006-01-02"); sinceMidnight >= w.cfg.ReportAt && day != lastReport && w.cfg.OnAlert != nil {
+				lastReport = day
+				if sinceMidnight-w.cfg.ReportAt > 10*time.Minute && time.Since(w.started) < 15*time.Minute {
+					continue // (re)started well after report time: today's was likely sent already
+				}
+				r := w.Report()
+				w.cfg.Journal.Write("report", map[string]any{"text": r})
+				w.cfg.OnAlert(ctx, r)
 			}
 		}
 	}
