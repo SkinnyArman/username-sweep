@@ -178,6 +178,9 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, s *tgx.Session,
 		switch v {
 		case tgx.Free:
 			out, detail = auth(ctx, name, "reserved")
+			if out == watch.OutDeferred { // already verified free above: alert anyway
+				out, detail = watch.OutFree, "FREE (verified by Telegram), not claimed: "+detail+" — claim it by hand"
+			}
 		case tgx.Occupied:
 			out = watch.OutOccupied
 		}

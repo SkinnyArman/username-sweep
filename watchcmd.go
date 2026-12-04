@@ -214,55 +214,59 @@ func newAuthority(s *tgx.Session, claim bool, tierOK func(string) bool, maxClaim
 		claims = within(claims, 24*time.Hour)
 		if len(asks) >= maxAsks {
 			mu.Unlock()
-			return watch.OutFree, "t.me looks empty, NOT verified (hourly Telegram budget used up) — check manually"
+			return watch.OutDeferred, "hourly Telegram budget used up"
 		}
 		asks = append(asks, time.Now())
 		canClaim := claim && tierOK(tier) && (maxClaims <= 0 || len(claims) < maxClaims)
 		mu.Unlock()
 
-		if canClaim {
-			h, err := s.Claim(ctx, name)
-			switch {
-			case err == nil:
-				mu.Lock()
-				claims = append(claims, time.Now())
-				mu.Unlock()
-				go func() {
-					if err := s.EnsureSpare(context.Background(), 1); err != nil {
-						logger.Printf("prepare next holder: %v", err)
-						if errors.Is(err, tgx.ErrNoSlots) {
-							slotsFull(context.Background(), "")
-						}
-					}
-				}()
-				return watch.OutClaimed, fmt.Sprintf("parked on your channel %d — it's yours", h.ID)
-			case errors.Is(err, tgx.ErrTaken):
-				return watch.OutOccupied, "telegram: still occupied"
-			case errors.Is(err, tgx.ErrNotHere):
-				return watch.OutUnhuntable, "telegram: reserved or Fragment-only"
-			case errors.Is(err, tgx.ErrNoSlots):
-				slotsFull(ctx, name)
-				return watch.OutFree, "FREE but this account has no public-channel slots left — claim it by hand NOW"
-			default:
-				return watch.OutFree, "t.me empty; claim failed: " + err.Error()
-			}
-		}
-
+		// Ask first (cheap, read-only). Most names that look empty on t.me are held by
+		// accounts with hidden profiles; trying to claim each of those would burn
+		// updateUsername calls and invite flood waits.
 		v, err := s.Check(ctx, name)
 		if err != nil {
-			return watch.OutFree, "t.me empty; telegram check failed: " + err.Error()
-		}
-		why := "auto-claim off for " + tier
-		if claim && tierOK(tier) {
-			why = fmt.Sprintf("daily auto-claim cap (%d) reached", maxClaims)
+			logger.Printf("authority %s: telegram check failed: %v (will retry)", name, err)
+			return watch.OutDeferred, "telegram check failed: " + err.Error()
 		}
 		switch v {
-		case tgx.Free:
-			return watch.OutFree, "FREE — claimable now (" + why + "). ./sweep claim " + name
 		case tgx.Occupied:
-			return watch.OutOccupied, "telegram: still occupied"
+			return watch.OutOccupied, "telegram: still occupied (hidden profile)"
+		case tgx.Free:
 		default:
 			return watch.OutUnhuntable, "telegram: " + string(v)
+		}
+
+		if !canClaim {
+			why := "auto-claim off for " + tier
+			if claim && tierOK(tier) {
+				why = fmt.Sprintf("daily auto-claim cap (%d) reached", maxClaims)
+			}
+			return watch.OutFree, "FREE (verified by Telegram) — claimable now (" + why + "). ./sweep claim " + name
+		}
+		h, err := s.Claim(ctx, name)
+		switch {
+		case err == nil:
+			mu.Lock()
+			claims = append(claims, time.Now())
+			mu.Unlock()
+			go func() {
+				if err := s.EnsureSpare(context.Background(), 1); err != nil {
+					logger.Printf("prepare next holder: %v", err)
+					if errors.Is(err, tgx.ErrNoSlots) {
+						slotsFull(context.Background(), "")
+					}
+				}
+			}()
+			return watch.OutClaimed, fmt.Sprintf("parked on your channel %d — it's yours", h.ID)
+		case errors.Is(err, tgx.ErrTaken):
+			return watch.OutOccupied, "telegram: taken by someone else first"
+		case errors.Is(err, tgx.ErrNotHere):
+			return watch.OutUnhuntable, "telegram: reserved or Fragment-only"
+		case errors.Is(err, tgx.ErrNoSlots):
+			slotsFull(ctx, name)
+			return watch.OutFree, "FREE (verified) but this account has no public-channel slots left — claim it by hand NOW"
+		default:
+			return watch.OutFree, "FREE (verified) but claim failed: " + err.Error() + " — claim it by hand NOW"
 		}
 	}
 }

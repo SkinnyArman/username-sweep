@@ -45,6 +45,7 @@ const (
 	OutOccupied                  // Telegram says someone still holds it
 	OutUnhuntable                // reserved / Fragment-only
 	OutError
+	OutDeferred // couldn't ask Telegram now (budget used up, flood wait, error): retry on a later check, no alert
 )
 
 // Authority checks (and possibly claims) a name with Telegram itself.
@@ -404,6 +405,8 @@ func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 			n.Occupied, n.Hidden, n.Changes, n.LastChange = false, false, n.Changes+1, time.Now()
 		case OutOccupied:
 			n.Hidden = true // t.me empty but held: re-ask at most every HiddenRecheck
+		case OutDeferred:
+			n.AuthorityAt = time.Time{} // still counted as held; the next t.me check asks again
 		}
 	}
 	w.mu.Unlock()
@@ -417,6 +420,8 @@ func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "UNHUNTABLE", Detail: detail})
 	case OutOccupied:
 		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "FALSE_ALARM", Detail: detail})
+	case OutDeferred:
+		// quiet: retried on the next check
 	default:
 		w.cfg.Logf("authority %s: %s", name, detail)
 	}
