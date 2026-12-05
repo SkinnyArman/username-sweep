@@ -31,6 +31,8 @@ func watchCmd(args []string) {
 	claim := fs.Bool("claim", true, "auto-claim verified-free names onto holder channels (needs a session)")
 	claimTiers := fs.String("claim-tiers", "all", "tiers to auto-claim (comma list, or \"all\"); other tiers only alert")
 	maxClaims := fs.Int("max-claims-day", 0, "auto-claim cap per 24h (0 = no cap)")
+	keepSlots := fs.Int("keep-slots", 15, "other tiers are only auto-claimed while this many public-channel slots stay free for -keep-for")
+	keepFor := fs.String("keep-for", "hot,warm", "tiers that may always use the kept slots")
 	maxAsks := fs.Int("max-tg-per-hour", 20, "per account: background Telegram checks per hour (fresh drops may exceed it)")
 	perDay := fs.Int("tg-per-day", 250, "per account: Telegram name checks per rolling 24h (checkUsername has a small daily allowance)")
 	maxPerMin := fs.Float64("max-per-min", 0, "adaptive rate may climb up to this many req/min (0 = fixed at -per-min)")
@@ -64,6 +66,10 @@ func watchCmd(args []string) {
 	// "reserved") were never wanted by anyone, so they'd only fill the ~10 public-channel
 	// slots per account. Claim those only if asked for by name.
 	claimTier := func(t string) bool { return tiersOK[t] || (allTiers && t != "reserved") }
+	priority := map[string]bool{}
+	for _, t := range strings.Split(*keepFor, ",") {
+		priority[strings.TrimSpace(t)] = true
+	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	bot := notify.FromEnv()
 	freed := &digest{}
@@ -104,7 +110,7 @@ func watchCmd(args []string) {
 				}
 			}
 		}
-		authority = newAuthority(pool, *claim, claimTier, *maxClaims, logger, slotsFull)
+		authority = newAuthority(pool, *claim, claimTier, *maxClaims, slotReserve{*keepSlots, priority}, logger, slotsFull)
 		go pingLoop(ctx, pool)
 		logger.Printf("telegram: %d account(s) connected, %d checks/day each; auto-claim=%v tiers=%s cap=%d/day, spare holders=%d",
 			len(sessions), *perDay, *claim, *claimTiers, *maxClaims, pool.Spare())
@@ -215,7 +221,13 @@ func watchCmd(args []string) {
 
 // newAuthority builds the "ask Telegram / claim" step on top of the account pool
 // (which enforces the per-account budgets and flood waits).
-func newAuthority(p *tgPool, claim bool, tierOK func(string) bool, maxClaims int, logger *log.Logger, slotsFull func(context.Context, string)) watch.Authority {
+// slotReserve keeps public-channel slots free for the valuable tiers.
+type slotReserve struct {
+	keep int
+	for_ map[string]bool
+}
+
+func newAuthority(p *tgPool, claim bool, tierOK func(string) bool, maxClaims int, rsv slotReserve, logger *log.Logger, slotsFull func(context.Context, string)) watch.Authority {
 	var mu sync.Mutex
 	var claims []time.Time
 	return func(ctx context.Context, name, tier string) (watch.Outcome, string) {
@@ -255,6 +267,9 @@ func newAuthority(p *tgPool, claim bool, tierOK func(string) bool, maxClaims int
 				why = fmt.Sprintf("daily auto-claim cap (%d) reached", maxClaims)
 			}
 			return watch.OutFree, "FREE (verified by Telegram) — claimable now (" + why + "). ./sweep claim " + name
+		}
+		if free := p.FreeSlots(); !rsv.for_[tier] && free-1 < rsv.keep {
+			return watch.OutFree, fmt.Sprintf("FREE (verified by Telegram) — not auto-claimed: keeping %d slots free for hot/warm names (%d free now). ./sweep claim %s", rsv.keep, free, name)
 		}
 		h, by, err := p.Claim(ctx, name, acct)
 		switch {

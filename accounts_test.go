@@ -67,3 +67,17 @@ func TestMinGap(t *testing.T) {
 		t.Fatalf("got %d calls inside the gap, want 2", got)
 	}
 }
+
+func TestFreeSlots(t *testing.T) {
+	p := testPool(t, 3, 10, 100)
+	p.accts[0].slotsUsed, p.accts[0].slotsLimit = 1, 10
+	p.accts[1].slotsUsed, p.accts[1].slotsLimit = 10, 10
+	// accts[2] not fetched yet: assumed 10 with no holders
+	if got := p.FreeSlots(); got != 19 {
+		t.Fatalf("free %d, want 19", got)
+	}
+	p.accts[0].FullAt = time.Now() // Telegram said full: don't count it
+	if got := p.FreeSlots(); got != 10 {
+		t.Fatalf("free %d, want 10", got)
+	}
+}

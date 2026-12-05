@@ -276,3 +276,46 @@ func (s *Session) save() {
 		}
 	}
 }
+
+// PublicSlots reports how many public channels this account owns (all of them, not
+// only sweep's holders) and how many it may own (Telegram's app config: 10 by
+// default, 20 with Premium). Only channels with a username count; spare holders don't.
+func (s *Session) PublicSlots(ctx context.Context) (used, limit int, err error) {
+	api, err := s.client()
+	if err != nil {
+		return 0, 0, err
+	}
+	chats, err := api.ChannelsGetAdminedPublicChannels(ctx, &tg.ChannelsGetAdminedPublicChannelsRequest{})
+	if err != nil {
+		return 0, 0, err
+	}
+	if c, ok := chats.(interface{ GetChats() []tg.ChatClass }); ok {
+		used = len(c.GetChats())
+	}
+	premium := false
+	if us, err := api.UsersGetUsers(ctx, []tg.InputUserClass{&tg.InputUserSelf{}}); err == nil && len(us) > 0 {
+		if u, ok := us[0].(*tg.User); ok {
+			premium = u.Premium
+		}
+	}
+	limit = 10
+	if premium {
+		limit = 20
+	}
+	if cfg, err := api.HelpGetAppConfig(ctx, 0); err == nil {
+		if ac, ok := cfg.(*tg.HelpAppConfig); ok {
+			key := "channels_public_limit_default"
+			if premium {
+				key = "channels_public_limit_premium"
+			}
+			if obj, ok := ac.Config.(*tg.JSONObject); ok {
+				for _, kv := range obj.Value {
+					if n, ok := kv.Value.(*tg.JSONNumber); ok && kv.Key == key && n.Value > 0 {
+						limit = int(n.Value)
+					}
+				}
+			}
+		}
+	}
+	return used, limit, nil
+}

@@ -60,6 +60,8 @@ type tgAccount struct {
 	ClaimFloodUntil time.Time   `json:"claim_flood_until,omitempty"`
 	FullAt          time.Time   `json:"full_at,omitempty"` // out of public-channel slots
 	last            time.Time   // last call (not persisted)
+	slotsUsed       int         // public channels owned (all, not just sweep's)
+	slotsLimit      int         // 0 = not fetched yet
 }
 
 func (a *tgAccount) n() int { return a.s.Account() }
@@ -209,10 +211,16 @@ func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.
 		var fw tgx.FloodWaitError
 		switch {
 		case err == nil:
+			p.mu.Lock()
+			a.slotsUsed++
+			p.mu.Unlock()
 			return h, a, nil
 		case errors.Is(err, tgx.ErrNoSlots):
 			p.mu.Lock()
 			a.FullAt = time.Now()
+			if a.slotsLimit > 0 {
+				a.slotsUsed = a.slotsLimit
+			}
 			p.saveLocked()
 			p.mu.Unlock()
 			p.logger.Printf("account %d: out of public-channel slots", a.n())
@@ -224,6 +232,40 @@ func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.
 		}
 	}
 	return tgx.Holder{}, nil, lastErr
+}
+
+// RefreshSlots asks every account how many public channels it owns and may own.
+func (p *tgPool) RefreshSlots(ctx context.Context) {
+	for _, a := range p.accts {
+		used, limit, err := a.s.PublicSlots(ctx)
+		if err != nil {
+			p.logger.Printf("account %d: slot count: %v", a.n(), err)
+			continue
+		}
+		p.mu.Lock()
+		a.slotsUsed, a.slotsLimit = used, limit
+		if used < limit {
+			a.FullAt = time.Time{}
+		}
+		p.mu.Unlock()
+	}
+}
+
+// FreeSlots: public usernames all accounts can still take.
+func (p *tgPool) FreeSlots() (n int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, a := range p.accts {
+		used, limit := a.slotsUsed, a.slotsLimit
+		if limit == 0 { // not fetched yet: assume the default and count our own holders
+			used, limit = len(a.s.Claimed()), 10
+		}
+		if a.full() {
+			continue
+		}
+		n += max(0, limit-used)
+	}
+	return n
 }
 
 // EnsureSpare keeps one empty holder channel ready on every account with slots.
@@ -293,6 +335,9 @@ func (p *tgPool) Status() string {
 	var parts []string
 	for _, a := range p.accts {
 		s := fmt.Sprintf("acct %d: %d/%d checks today, %d claimed", a.n(), a.used(24*time.Hour), p.perDay, len(a.s.Claimed()))
+		if a.slotsLimit > 0 {
+			s += fmt.Sprintf(", slots %d/%d", a.slotsUsed, a.slotsLimit)
+		}
 		if d := time.Until(a.FloodUntil); d > 0 {
 			s += fmt.Sprintf(", paused %s", d.Round(time.Minute))
 		}

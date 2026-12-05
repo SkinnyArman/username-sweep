@@ -20,16 +20,21 @@ import (
 )
 
 // pingLoop keeps Session.Health fresh so a dead/revoked session raises an alert.
+// It also refreshes each account's public-channel slot count every 30 minutes.
 func pingLoop(ctx context.Context, s *tgPool) {
 	s.Ping(ctx)
+	s.RefreshSlots(ctx)
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()
-	for {
+	for i := 1; ; i++ {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			s.Ping(ctx)
+			if i%6 == 0 {
+				s.RefreshSlots(ctx)
+			}
 		}
 	}
 }
