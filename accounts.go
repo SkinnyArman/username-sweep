@@ -81,8 +81,9 @@ type tgPool struct {
 	logger  *log.Logger
 	alert   func(string)
 
-	mu    sync.Mutex
-	accts []*tgAccount
+	mu        sync.Mutex
+	accts     []*tgAccount
+	lastSlots string
 }
 
 func newPool(path string, sessions []*tgx.Session, perDay, perHour int, logger *log.Logger, alert func(string)) *tgPool {
@@ -236,6 +237,18 @@ func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.
 
 // RefreshSlots asks every account how many public channels it owns and may own.
 func (p *tgPool) RefreshSlots(ctx context.Context) {
+	defer func() {
+		p.mu.Lock()
+		var parts []string
+		for _, a := range p.accts {
+			parts = append(parts, fmt.Sprintf("acct %d %d/%d", a.n(), a.slotsUsed, a.slotsLimit))
+		}
+		p.mu.Unlock()
+		if line := strings.Join(parts, ", "); line != p.lastSlots {
+			p.lastSlots = line
+			p.logger.Printf("public-channel slots used: %s — %d free", line, p.FreeSlots())
+		}
+	}()
 	for _, a := range p.accts {
 		used, limit, err := a.s.PublicSlots(ctx)
 		if err != nil {
