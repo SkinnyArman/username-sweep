@@ -22,6 +22,7 @@ import (
 )
 
 type Config struct {
+	Account     int // 1, 2, 3... (which TG<n>_ credentials)
 	APIID       int
 	APIHash     string
 	Phone       string // optional; prompted if empty
@@ -36,7 +37,53 @@ func LoadConfig(sessionPath string) (Config, error) {
 	if err != nil || id == 0 || os.Getenv("TG_API_HASH") == "" {
 		return Config{}, errors.New("set TG_API_ID and TG_API_HASH (get them at https://my.telegram.org) in .env or the environment")
 	}
-	return Config{APIID: id, APIHash: os.Getenv("TG_API_HASH"), Phone: os.Getenv("TG_PHONE"), SessionPath: sessionPath}, nil
+	return Config{Account: 1, APIID: id, APIHash: os.Getenv("TG_API_HASH"), Phone: os.Getenv("TG_PHONE"), SessionPath: sessionPath}, nil
+}
+
+// envPrefix: account 1 uses TG_API_ID..., account n uses TG<n>_API_ID...
+func envPrefix(n int) string {
+	if n <= 1 {
+		return "TG_"
+	}
+	return "TG" + strconv.Itoa(n) + "_"
+}
+
+// AccountFiles returns account n's session and holder-channel files inside dir:
+// tg.session/holders.json for account 1, tg<n>.session/holders<n>.json otherwise.
+func AccountFiles(dir string, n int) (session, holders string) {
+	if n <= 1 {
+		return dir + "/tg.session", dir + "/holders.json"
+	}
+	k := strconv.Itoa(n)
+	return dir + "/tg" + k + ".session", dir + "/holders" + k + ".json"
+}
+
+// LoadAccount reads account n's credentials (TG_* for 1, TG<n>_* otherwise) from the
+// environment or .env, with its session file in dir.
+func LoadAccount(dir string, n int) (Config, error) {
+	env.Load(".env")
+	p := envPrefix(n)
+	id, err := strconv.Atoi(os.Getenv(p + "API_ID"))
+	if err != nil || id == 0 || os.Getenv(p+"API_HASH") == "" {
+		return Config{}, fmt.Errorf("account %d: set %sAPI_ID and %sAPI_HASH (https://my.telegram.org) in .env", n, p, p)
+	}
+	sess, _ := AccountFiles(dir, n)
+	return Config{Account: n, APIID: id, APIHash: os.Getenv(p + "API_HASH"), Phone: os.Getenv(p + "PHONE"), SessionPath: sess}, nil
+}
+
+// Accounts lists the account numbers (1..9) that have both credentials and a session file.
+func Accounts(dir string) []int {
+	var out []int
+	for n := 1; n <= 9; n++ {
+		sess, _ := AccountFiles(dir, n)
+		if _, err := os.Stat(sess); err != nil {
+			continue
+		}
+		if _, err := LoadAccount(dir, n); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func NewClient(cfg Config) *telegram.Client {

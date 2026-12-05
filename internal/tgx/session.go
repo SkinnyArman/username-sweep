@@ -88,6 +88,9 @@ func StartSession(ctx context.Context, cfg Config, holdersPath string, logf func
 	}
 }
 
+// Account is the account number this session belongs to (1, 2, 3...).
+func (s *Session) Account() int { return s.cfg.Account }
+
 // Ping makes a cheap authorized call so health checks notice a dead or revoked session.
 func (s *Session) Ping(ctx context.Context) error {
 	api, err := s.client()

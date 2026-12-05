@@ -20,12 +20,14 @@ import (
 
 func login(args []string) {
 	fs := flag.NewFlagSet("login", flag.ExitOnError)
-	sess := fs.String("session", "data/tg.session", "session file")
+	acct := fs.Int("account", 1, "which account: 1 uses TG_API_ID/TG_API_HASH/TG_PHONE, n uses TG<n>_...")
+	dir := fs.String("data", "data", "data directory (sessions live here)")
 	fs.Parse(args)
-	cfg, err := tgx.LoadConfig(*sess)
+	cfg, err := tgx.LoadAccount(*dir, *acct)
 	if err != nil {
 		fatal(err)
 	}
+	sess := &cfg.SessionPath
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	err = tgx.Run(ctx, cfg, true, func(ctx context.Context, api *tg.Client) error {

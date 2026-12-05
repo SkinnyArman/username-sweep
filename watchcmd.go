@@ -310,20 +310,21 @@ func slotNotifier(bot *notify.Bot, logger *log.Logger) func(context.Context, str
 // claimCmd: ./sweep claim <name> — park a name on a holder channel right now.
 func claimCmd(args []string) {
 	fs := flag.NewFlagSet("claim", flag.ExitOnError)
-	sess := fs.String("session", "data/tg.session", "session file")
+	acct := fs.Int("account", 1, "which Telegram account claims it (1, 2, 3...)")
 	dir := fs.String("data", "data", "data directory")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		fatal(errors.New("usage: sweep claim <username>"))
+		fatal(errors.New("usage: sweep claim [-account N] <username>  (stop the hunter first: one process per session)"))
 	}
 	name := strings.ToLower(strings.TrimPrefix(fs.Arg(0), "@"))
-	cfg, err := tgx.LoadConfig(*sess)
+	cfg, err := tgx.LoadAccount(*dir, *acct)
 	if err != nil {
 		fatal(err)
 	}
+	_, holders := tgx.AccountFiles(*dir, *acct)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	s, err := tgx.StartSession(ctx, cfg, *dir+"/holders.json", log.New(os.Stderr, "", 0).Printf)
+	s, err := tgx.StartSession(ctx, cfg, holders, log.New(os.Stderr, "", 0).Printf)
 	if err != nil {
 		fatal(err)
 	}
@@ -331,24 +332,25 @@ func claimCmd(args []string) {
 	if err != nil {
 		fatal(fmt.Errorf("claim @%s: %w", name, err))
 	}
-	appendLine(*dir+"/claimed.txt", fmt.Sprintf("%s\tmanual\t%s", name, time.Now().UTC().Format(time.RFC3339)))
+	appendLine(*dir+"/claimed.txt", fmt.Sprintf("%s\tmanual (account %d)\t%s", name, *acct, time.Now().UTC().Format(time.RFC3339)))
 	fmt.Printf("claimed @%s on channel %d — https://t.me/%s\n", name, h.ID, name)
 }
 
 // holdersCmd: ./sweep holders [-prepare N] — list claimed names / make spare holder channels.
 func holdersCmd(args []string) {
 	fs := flag.NewFlagSet("holders", flag.ExitOnError)
-	sess := fs.String("session", "data/tg.session", "session file")
+	acct := fs.Int("account", 1, "which Telegram account (1, 2, 3...)")
 	dir := fs.String("data", "data", "data directory")
 	prepare := fs.Int("prepare", 0, "create spare holder channels until this many are ready")
 	fs.Parse(args)
-	cfg, err := tgx.LoadConfig(*sess)
+	cfg, err := tgx.LoadAccount(*dir, *acct)
 	if err != nil {
 		fatal(err)
 	}
+	_, holders := tgx.AccountFiles(*dir, *acct)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	s, err := tgx.StartSession(ctx, cfg, *dir+"/holders.json", log.New(os.Stderr, "", 0).Printf)
+	s, err := tgx.StartSession(ctx, cfg, holders, log.New(os.Stderr, "", 0).Printf)
 	if err != nil {
 		fatal(err)
 	}
