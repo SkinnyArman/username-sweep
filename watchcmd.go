@@ -62,6 +62,7 @@ func watchCmd(args []string) {
 
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	bot := notify.FromEnv()
+	freed := &digest{}
 	if bot == nil {
 		logger.Print("no TG_BOT_TOKEN/TG_CHAT_ID: alerts go to the log and data/events.log only")
 	}
@@ -89,7 +90,12 @@ func watchCmd(args []string) {
 				}
 			}
 		}
-		authority = newAuthority(session, *claim, func(t string) bool { return allTiers || tiersOK[t] }, *maxClaims, *maxAsks, logger, slotsFull)
+		authority = newAuthority(session, *claim, func(t string) bool {
+			// "all" means the watched tiers; names freed from Telegram's reservation
+			// (tier "reserved") were never wanted by anyone, so they'd only fill the
+			// ~10 public-channel slots. Claim those only if asked for by name.
+			return tiersOK[t] || (allTiers && t != "reserved")
+		}, *maxClaims, *maxAsks, logger, slotsFull)
 		go pingLoop(ctx, session)
 		logger.Printf("telegram connected: drops are verified instantly; auto-claim=%v tiers=%s cap=%d/day, spare holders=%d",
 			*claim, *claimTiers, *maxClaims, session.Spare())
@@ -153,7 +159,9 @@ func watchCmd(args []string) {
 		Logf:         logger.Printf,
 		OnEvent: func(ctx context.Context, e watch.Event) {
 			icon := map[string]string{"CLAIMED": "✅", "DROPPED": "🟢"}[e.Kind]
-			if icon == "" || (e.Kind == "DROPPED" && !strings.Contains(e.Detail, "FREE")) {
+			if e.Kind == "DROPPED" && e.Tier == "reserved" {
+				freed.add(e.Name) // can be hundreds at once: one hourly digest instead
+			} else if icon == "" || (e.Kind == "DROPPED" && !strings.Contains(e.Detail, "FREE")) {
 				// Only things you can act on reach the bot: our claims, and names Telegram
 				// itself says are free. Everything else is in events.log and the daily report.
 			} else if err := bot.Send(ctx, fmt.Sprintf("%s %s  @%s  [%s]\n%s\nhttps://t.me/%s", icon, e.Kind, e.Name, e.Tier, e.Detail, e.Name)); err != nil {
@@ -187,6 +195,11 @@ func watchCmd(args []string) {
 		// Released reserved names go through the watcher's events: alert, claimed.txt, report.
 		go rc.loop(ctx, *recheckEvery, session, authority, journal, logger, w.Emit)
 	}
+	go freed.loop(ctx, time.Hour, func(m string) {
+		if err := bot.Send(ctx, m); err != nil {
+			logger.Printf("bot: %v", err)
+		}
+	})
 	if err := w.Run(ctx); err != nil {
 		fatal(err)
 	}
@@ -379,4 +392,43 @@ func scoutChecksToday(path string, loc *time.Location) int {
 		return 0
 	}
 	return n
+}
+
+// digest collects names freed from Telegram's reservation and sends them as one
+// message per interval (a recheck pass can turn up hundreds of junk words at once).
+type digest struct {
+	mu    sync.Mutex
+	names []string
+}
+
+func (d *digest) add(name string) {
+	d.mu.Lock()
+	d.names = append(d.names, name)
+	d.mu.Unlock()
+}
+
+func (d *digest) loop(ctx context.Context, every time.Duration, send func(string)) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		d.mu.Lock()
+		names := d.names
+		d.names = nil
+		d.mu.Unlock()
+		if len(names) == 0 {
+			continue
+		}
+		list := names
+		more := ""
+		if len(list) > 40 {
+			list, more = list[:40], fmt.Sprintf(" … +%d more (data/events.log)", len(names)-40)
+		}
+		send(fmt.Sprintf("🟢 %d formerly reserved names are free now (not auto-claimed; ./sweep claim NAME to take one):\n%s%s",
+			len(names), strings.Join(list, ", "), more))
+	}
 }
