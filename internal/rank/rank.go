@@ -174,7 +174,14 @@ func Value(name, category string, freqRank int) int {
 	if strings.HasPrefix(category, "lang_") {
 		v += 8 // real word in another language: less contested than English
 	}
-	freqCat := category == "en5" || category == "en6" || category == "tier2" || category == "en_freq" || strings.HasPrefix(category, "lang_")
+	if strings.HasPrefix(category, "cur_") {
+		v += 45 // hand-picked for demand (lists/curated.txt): beats length
+	}
+	if category == "en_long" {
+		v += 5
+	}
+	freqCat := category == "en5" || category == "en6" || category == "tier2" || category == "en_freq" ||
+		category == "en_long" || strings.HasPrefix(category, "lang_") || strings.HasPrefix(category, "cur_")
 	if freqRank > 0 && freqCat {
 		v += int(25 * (1 - math.Log(float64(freqRank))/math.Log(50000)))
 	} else if category == "tier2" {

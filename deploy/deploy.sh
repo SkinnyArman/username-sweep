@@ -81,7 +81,9 @@ if [ "$ROLE" = hunter ]; then
   done
   cp data/pool/huntable.txt data/pool/unhuntable.txt "$DATA/data/pool/" 2>/dev/null || true
 else
-  cp data/scout/pool-*.txt data/scout/pool-meta.tsv "$DATA/data/scout/"
+  # Candidate pools are generated (scripts/build_*pool.py), not server state: always replace.
+  mkdir -p "$STAGE/data/scout"
+  cp data/scout/pool-*.txt data/scout/pool-meta*.tsv "$STAGE/data/scout/"
   cp data/profiles.json "$DATA/data/" 2>/dev/null || true   # warm rank cache
 fi
 

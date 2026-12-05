@@ -33,7 +33,7 @@ import (
 
 func scoutCmd(args []string) {
 	fs := flag.NewFlagSet("scout", flag.ExitOnError)
-	pools := fs.String("pools", "targets.txt,data/pool/targets.txt,data/scout/pool-en_freq.txt,data/scout/pool-lang_*.txt,data/scout/pool-en_dict.txt,data/scout/pool-pal5.txt,data/scout/pool-pal6.txt,data/scout/pool-cvcvc.txt",
+	pools := fs.String("pools", "targets.txt,data/pool/targets.txt,data/scout/pool-curated.txt,data/scout/pool-en_freq.txt,data/scout/pool-lang_*.txt,data/scout/pool-long.txt,data/scout/pool-en_dict.txt,data/scout/pool-pal5.txt,data/scout/pool-pal6.txt,data/scout/pool-cvcvc.txt",
 		"candidate files in priority order (globs ok)")
 	dbPath := fs.String("db", "data/scout/classified.tsv", "append-only classification log (resumable)")
 	perMin := fs.Float64("per-min", 300, "starting request rate")

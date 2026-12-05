@@ -31,7 +31,7 @@ type ranked struct {
 func rankCmd(args []string) {
 	fs := flag.NewFlagSet("rank", flag.ExitOnError)
 	lists := fs.String("lists", "data/huntable.txt,data/pool/huntable.txt", "huntable lists to merge")
-	metaPath := fs.String("meta", "data/pool/meta.tsv,data/scout/pool-meta.tsv", "category/frequency metadata (comma list)")
+	metaPath := fs.String("meta", "data/pool/meta.tsv,data/scout/pool-meta.tsv,data/scout/pool-meta-long.tsv", "category/frequency metadata (comma list)")
 	freqPath := fs.String("freq", "data/freq.tsv", "word frequency ranks (name<TAB>rank)")
 	cachePath := fs.String("cache", "data/profiles.json", "profile cache")
 	maxAge := fs.Duration("max-age", 24*time.Hour, "refetch profiles older than this")
@@ -71,6 +71,13 @@ func rankCmd(args []string) {
 			n, _ := strconv.Atoi(col(r, len(r)-1))
 			if n > 0 && freq[r[0]] == 0 {
 				freq[r[0]] = n
+			}
+			// Hand-curated names keep their curated category even if they were first
+			// classified from another pool (e.g. "fierce" from en_freq).
+			if c := col(r, 1); strings.HasPrefix(c, "cur_") {
+				if _, held := cat[r[0]]; held {
+					cat[r[0]] = c
+				}
 			}
 		}
 	}
