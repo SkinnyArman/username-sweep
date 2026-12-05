@@ -174,7 +174,10 @@ func Value(name, category string, freqRank int) int {
 	if strings.HasPrefix(category, "lang_") {
 		v += 8 // real word in another language: less contested than English
 	}
-	if strings.HasPrefix(category, "cur_") {
+	switch {
+	case strings.HasPrefix(category, "cur_names"):
+		v += 25 // common first names: wanted, but there are many
+	case strings.HasPrefix(category, "cur_"):
 		v += 45 // hand-picked for demand (lists/curated.txt): beats length
 	}
 	if category == "en_long" {
