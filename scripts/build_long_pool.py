@@ -84,6 +84,38 @@ for p in PRE:
     for s in SUF:
         add("curated", "cur_combo", p + s)
 
+# 2b. Fan-made variants of club names (the official ones are often reserved):
+# underscore splits at real word boundaries (liver_pool, man_utd, real_madrid) and fan
+# suffixes (liverpoolfans, chelsea_army). Never "official": that would claim to be the club.
+CLUB_TOKENS = set("""man manchester united utd city real madrid barca fc cf ac as ss inter milan roma
+bayern munich muenchen borussia dortmund liver pool west ham aston villa crystal palace atletico
+athletic club paris saint germain boca juniors river plate red devils star zvezda sporting olympique
+leeds newcastle hamburger werder bremen eintracht frankfurt union berlin st pauli lazio napoli
+juve torino genoa sevilla valencia betis celtic rangers ajax porto benfica galatasaray fener
+esteghlal persepolis perspolis tractor sepahan forza halla hala viva visca mia san""".split())
+FAN = "fans fan nation army family news daily hq world ultras forever tv lovers".split()
+clubs = [w for w, (c, _) in list(meta.items()) if c == "cur_club"]
+
+
+def word(t):
+    return t in CLUB_TOKENS or (len(t) >= 3 and en_rank.get(t, 10**9) <= 20000)
+
+
+for name in clubs:
+    for i in range(2, len(name) - 1):
+        a, b = name[:i], name[i:]
+        if word(a) and word(b):
+            add("curated", "cur_clubfan", a + "_" + b)
+    for f in FAN:
+        if "_" not in name:  # real_madridfans looks wrong; real_madrid_fans is fine
+            add("curated", "cur_clubfan", name + f)
+        add("curated", "cur_clubfan", name + "_" + f)
+for v in "man_utd man_united man_city real_madrid ac_milan inter_milan as_roma ss_lazio fc_barcelona " \
+         "fc_bayern bayern_munich borussia_dortmund paris_sg psg_fans fc_porto sl_benfica boca_juniors " \
+         "river_plate red_devils the_reds the_blues the_gunners liver_pool la_liga premier_league " \
+         "serie_a champions_league ucl_fans worldcup world_cup team_melli teammelli".split():
+    add("curated", "cur_clubfan", v)
+
 # 3. Long common words: English 7-11 letters, other languages 7-10.
 for w, r in freq("en", 50000):
     if 7 <= len(w) <= 11:
