@@ -195,7 +195,7 @@ func (p *tgPool) Check(ctx context.Context, name string, why purpose) (tgx.Verdi
 // Claim parks name on a holder channel, preferring account first (the one that just
 // saw it free), then any other account with slots. Returns tgx.ErrNoSlots when every
 // account is full.
-func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.Holder, *tgAccount, error) {
+func (p *tgPool) Claim(ctx context.Context, name, tier string, first *tgAccount) (tgx.Holder, *tgAccount, error) {
 	p.mu.Lock()
 	order := append([]*tgAccount(nil), p.accts...)
 	p.mu.Unlock()
@@ -215,6 +215,8 @@ func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.
 			p.mu.Lock()
 			a.slotsUsed++
 			p.mu.Unlock()
+			a.s.SetTier(name, tier)
+			h.Tier = tier
 			return h, a, nil
 		case errors.Is(err, tgx.ErrNoSlots):
 			p.mu.Lock()
@@ -233,6 +235,74 @@ func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.
 		}
 	}
 	return tgx.Holder{}, nil, lastErr
+}
+
+// Bump makes room for name when every slot is full: the oldest claim whose tier isn't
+// protected (and isn't manual) has its channel switched straight to name, in one call.
+// Returns the username that was let go.
+func (p *tgPool) Bump(ctx context.Context, name, tier string, protected func(string) bool) (tgx.Holder, *tgAccount, string, error) {
+	tried := map[string]bool{}
+	for {
+		var acct *tgAccount
+		var victim tgx.Holder
+		for _, a := range p.accts {
+			if time.Now().Before(a.ClaimFloodUntil) {
+				continue
+			}
+			for _, h := range a.s.Claimed() {
+				if tried[h.Username] || h.Tier == "" || h.Tier == "manual" || protected(h.Tier) {
+					continue
+				}
+				if acct == nil || h.ClaimedAt.Before(victim.ClaimedAt) {
+					acct, victim = a, h
+				}
+			}
+		}
+		if acct == nil {
+			return tgx.Holder{}, nil, "", tgx.ErrNoSlots
+		}
+		tried[victim.Username] = true
+		h, err := acct.s.Replace(ctx, victim.Username, name, tier)
+		var fw tgx.FloodWaitError
+		switch {
+		case err == nil:
+			p.logger.Printf("account %d: released @%s (%s) to make room for @%s (%s)", acct.n(), victim.Username, victim.Tier, name, tier)
+			return h, acct, victim.Username, nil
+		case errors.As(err, &fw):
+			p.flood(acct, fw.Wait, true)
+		case errors.Is(err, tgx.ErrTaken), errors.Is(err, tgx.ErrNotHere):
+			return tgx.Holder{}, acct, "", err // the new name is the problem, not this account
+		default:
+			p.logger.Printf("account %d: swap @%s -> @%s: %v", acct.n(), victim.Username, name, err)
+		}
+	}
+}
+
+// BackfillTiers labels holders claimed before tiers were recorded, from claimed.txt
+// (name, tier, time). Unknown ones count as manual, so they're never swapped out.
+func (p *tgPool) BackfillTiers(claimedTxt string) {
+	known := map[string]string{}
+	if rows, err := readTSV(claimedTxt); err == nil {
+		for _, r := range rows {
+			if t := col(r, 1); t != "" {
+				if strings.HasPrefix(t, "manual") {
+					t = "manual"
+				}
+				known[r[0]] = t
+			}
+		}
+	}
+	for _, a := range p.accts {
+		for _, h := range a.s.Claimed() {
+			if h.Tier == "" {
+				t := known[h.Username]
+				if t == "" {
+					t = "manual"
+				}
+				a.s.SetTier(h.Username, t)
+			}
+		}
+	}
 }
 
 // RefreshSlots asks every account how many public channels it owns and may own.

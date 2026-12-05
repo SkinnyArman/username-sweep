@@ -101,6 +101,7 @@ func watchCmd(args []string) {
 			fatal(errors.New("no Telegram account could connect"))
 		}
 		pool = newPool(*dir+"/tg-budget.json", sessions, *perDay, *maxAsks, logger, func(m string) { bot.Send(ctx, m) })
+		pool.BackfillTiers(*dir + "/claimed.txt")
 		slotsFull := slotNotifier(bot, logger)
 		if *claim {
 			if err := pool.EnsureSpare(ctx); err != nil {
@@ -271,7 +272,12 @@ func newAuthority(p *tgPool, claim bool, tierOK func(string) bool, maxClaims int
 		if free := p.FreeSlots(); !rsv.for_[tier] && free-1 < rsv.keep {
 			return watch.OutFree, fmt.Sprintf("FREE (verified by Telegram) — not auto-claimed: keeping %d slots free for hot/warm names (%d free now). ./sweep claim %s", rsv.keep, free, name)
 		}
-		h, by, err := p.Claim(ctx, name, acct)
+		h, by, err := p.Claim(ctx, name, tier, acct)
+		bumped := ""
+		if errors.Is(err, tgx.ErrNoSlots) && rsv.for_[tier] {
+			// All full, but this one matters: let the oldest lower-tier claim go for it.
+			h, by, bumped, err = p.Bump(ctx, name, tier, func(t string) bool { return rsv.for_[t] })
+		}
 		switch {
 		case err == nil:
 			mu.Lock()
@@ -285,6 +291,9 @@ func newAuthority(p *tgPool, claim bool, tierOK func(string) bool, maxClaims int
 					}
 				}
 			}()
+			if bumped != "" {
+				return watch.OutClaimed, fmt.Sprintf("parked on your channel %d (account %d) — it's yours. Slots were full, so @%s (lower tier) was released for it", h.ID, by.n(), bumped)
+			}
 			return watch.OutClaimed, fmt.Sprintf("parked on your channel %d (account %d) — it's yours", h.ID, by.n())
 		case errors.Is(err, tgx.ErrTaken):
 			return watch.OutOccupied, "telegram: taken by someone else first"

@@ -19,6 +19,7 @@ type Holder struct {
 	AccessHash int64     `json:"access_hash"`
 	Username   string    `json:"username,omitempty"` // empty = spare
 	ClaimedAt  time.Time `json:"claimed_at,omitempty"`
+	Tier       string    `json:"tier,omitempty"` // watch tier the name came from; "manual" = never swapped out
 }
 
 var (
@@ -318,4 +319,56 @@ func (s *Session) PublicSlots(ctx context.Context) (used, limit int, err error) 
 		}
 	}
 	return used, limit, nil
+}
+
+// SetTier records which tier the name parked on a holder came from.
+func (s *Session) SetTier(username, tier string) {
+	s.mu.Lock()
+	changed := false
+	for _, h := range s.holders {
+		if h.Username == username && h.Tier != tier {
+			h.Tier, changed = tier, true
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.save()
+	}
+}
+
+// Replace moves the holder channel that carries old over to name in one
+// channels.updateUsername call: no slot is needed, and if name can't be taken the
+// channel keeps old. Returns the same errors as Claim.
+func (s *Session) Replace(ctx context.Context, old, name, tier string) (Holder, error) {
+	api, err := s.client()
+	if err != nil {
+		return Holder{}, err
+	}
+	s.mu.Lock()
+	var h *Holder
+	for _, x := range s.holders {
+		if x.Username == old {
+			h = x
+		}
+	}
+	s.mu.Unlock()
+	if h == nil {
+		return Holder{}, fmt.Errorf("no holder carries @%s", old)
+	}
+	if _, err := api.ChannelsUpdateUsername(ctx, &tg.ChannelsUpdateUsernameRequest{
+		Channel:  &tg.InputChannel{ChannelID: h.ID, AccessHash: h.AccessHash},
+		Username: name,
+	}); err != nil {
+		return Holder{}, mapErr(err)
+	}
+	s.mu.Lock()
+	h.Username, h.ClaimedAt, h.Tier = name, time.Now().UTC(), tier
+	out := *h
+	s.mu.Unlock()
+	s.save()
+	api.ChannelsEditTitle(ctx, &tg.ChannelsEditTitleRequest{
+		Channel: &tg.InputChannel{ChannelID: h.ID, AccessHash: h.AccessHash},
+		Title:   "@" + name,
+	})
+	return out, nil
 }
