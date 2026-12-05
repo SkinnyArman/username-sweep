@@ -93,6 +93,7 @@ type scout struct {
 	rankArgs string
 
 	mu     sync.Mutex
+	pubMu  sync.Mutex
 	latest map[string]record
 	f      *os.File
 
@@ -263,10 +264,102 @@ feed:
 	wg.Wait()
 	s.logger.Printf("scout pass done: %d in %s", len(todo), time.Since(start).Round(time.Second))
 	if ctx.Err() == nil {
-		s.bot.Send(ctx, fmt.Sprintf("🛰 classify pass finished: %s names in %s (%d errors, %d rate-limits). Errors get retried next pass.",
-			commaInt(len(todo)), time.Since(start).Round(time.Minute), s.errs.Load(), s.limited.Load()))
+		// Rank right away so the report (and the hunter) see the new names now.
+		if err := s.publish(ctx); err != nil {
+			s.logger.Printf("publish after pass: %v", err)
+		}
+		s.bot.Send(ctx, s.passReport(todo, time.Since(start)))
 	}
 	return len(todo)
+}
+
+// group buckets pool categories for the pass report.
+func group(cat string) string {
+	switch {
+	case strings.HasPrefix(cat, "cur_names"):
+		return "first names"
+	case cat == "cur_club" || cat == "cur_clubfan":
+		return "football clubs + fan names"
+	case strings.HasPrefix(cat, "cur_"):
+		return "curated"
+	case cat == "en_long":
+		return "English 7-11 letters"
+	case strings.HasPrefix(cat, "lang_long_"):
+		return "other languages 7-10"
+	}
+	return "other pools"
+}
+
+// passReport: what the finished pass found, for the bot.
+func (s *scout) passReport(todo []targets.Target, took time.Duration) string {
+	type tally struct{ n, held, verify, out int }
+	groups := map[string]*tally{}
+	inPass := map[string]bool{}
+	s.mu.Lock()
+	for _, t := range todo {
+		inPass[t.Name] = true
+		g := group(t.Tier)
+		if groups[g] == nil {
+			groups[g] = &tally{}
+		}
+		tl := groups[g]
+		tl.n++
+		switch r := s.latest[t.Name]; {
+		case r.held:
+			tl.held++
+		case r.hunt && r.status == "free_now":
+			tl.verify++
+		default:
+			tl.out++
+		}
+	}
+	s.mu.Unlock()
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "🛰 Scout pass finished: %s names in %s (%d errors, %d rate-limits)\n\n", commaInt(len(todo)), took.Round(time.Minute), s.errs.Load(), s.limited.Load())
+	b.WriteString("group: huntable (held) · looks free (to verify) · unhuntable\n")
+	var names []string
+	for g := range groups {
+		names = append(names, g)
+	}
+	sort.Slice(names, func(i, j int) bool { return groups[names[i]].n > groups[names[j]].n })
+	for _, g := range names {
+		t := groups[g]
+		fmt.Fprintf(&b, "• %s (%s): %s · %s · %s\n", g, commaInt(t.n), commaInt(t.held), commaInt(t.verify), commaInt(t.out))
+	}
+
+	// New names that ranked into hot / warm.
+	rows, _ := readTSV("data/scout/watchlist.txt")
+	var hot, warm []string
+	nHot, nWarm := 0, 0
+	for _, r := range rows {
+		switch col(r, 1) {
+		case "hot":
+			nHot++
+			if inPass[r[0]] {
+				hot = append(hot, r[0])
+			}
+		case "warm":
+			nWarm++
+			if inPass[r[0]] {
+				warm = append(warm, r[0])
+			}
+		}
+	}
+	at := func(l []string, n int) string {
+		if len(l) > n {
+			l = l[:n]
+		}
+		return "@" + strings.Join(l, " @")
+	}
+	if len(hot) > 0 {
+		fmt.Fprintf(&b, "\n🔥 %d new in hot (of %d), checked every 30s:\n%s\n", len(hot), nHot, at(hot, 40))
+	}
+	if len(warm) > 0 {
+		fmt.Fprintf(&b, "\n🌡 %d new in warm (of %d), every 10 min. Top: %s\n", len(warm), nWarm, at(warm, 25))
+	}
+	b.WriteString("\nWatchlist published; the hunter picks it up within 5 min. Names that look free are verified with Telegram by the hunter.")
+	return b.String()
 }
 
 func (s *scout) record(r result) {
@@ -297,6 +390,8 @@ func (s *scout) publishLoop(ctx context.Context, every time.Duration) {
 }
 
 func (s *scout) publish(ctx context.Context) error {
+	s.pubMu.Lock() // the timer and the end of a pass may both publish
+	defer s.pubMu.Unlock()
 	var held, unverified [][]string
 	counts := map[string]int{}
 	s.mu.Lock()
