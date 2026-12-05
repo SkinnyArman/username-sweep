@@ -51,8 +51,23 @@ const (
 // Authority checks (and possibly claims) a name with Telegram itself.
 type Authority func(ctx context.Context, name, tier string) (Outcome, string)
 
-// HiddenRecheck is how often a hidden-holder name may be re-asked to Telegram.
-const HiddenRecheck = 6 * time.Hour
+// HiddenRecheck is how often a hidden-holder name may be re-asked to Telegram. Each
+// ask spends the account's small daily checkUsername allowance, so it depends on tier.
+func HiddenRecheck(tier string) time.Duration {
+	switch tier {
+	case "hot":
+		return 6 * time.Hour
+	case "warm":
+		return 12 * time.Hour
+	}
+	return 48 * time.Hour
+}
+
+type hiddenKey struct{}
+
+// IsHiddenReask tells an Authority that this call re-asks a name whose holder has a
+// hidden profile (lower priority than a fresh drop).
+func IsHiddenReask(ctx context.Context) bool { v, _ := ctx.Value(hiddenKey{}).(bool); return v }
 
 // Event is something worth telling a human about.
 type Event struct {
@@ -386,14 +401,15 @@ func (w *Watcher) confirmDrop(ctx context.Context, name, tier string) {
 func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 	w.mu.Lock()
 	n, ok := w.names[name]
-	if !ok || (n.Hidden && time.Since(n.AuthorityAt) < HiddenRecheck) {
+	if !ok || (n.Hidden && time.Since(n.AuthorityAt) < HiddenRecheck(tier)) {
 		w.mu.Unlock()
 		return
 	}
+	hidden := n.Hidden
 	n.AuthorityAt = time.Now()
 	w.mu.Unlock()
 
-	out, detail := w.cfg.Authority(ctx, name, tier)
+	out, detail := w.cfg.Authority(context.WithValue(ctx, hiddenKey{}, hidden), name, tier)
 
 	w.mu.Lock()
 	n, ok = w.names[name]
