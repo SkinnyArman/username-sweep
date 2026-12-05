@@ -37,6 +37,8 @@ type Name struct {
 	// SeenProfile: this hunter has seen a t.me profile for the name. Only then is
 	// "t.me empty" a fresh drop; otherwise the holder was hidden all along.
 	SeenProfile bool `json:"seen_profile,omitempty"`
+
+	gen int // bumps when the name is rescheduled; older queue items are skipped
 }
 
 // Outcome is what the authority (a logged-in Telegram session) decided about a suspected drop.
@@ -109,7 +111,7 @@ type Watcher struct {
 	lim     *rate.Limiter
 	mu      sync.Mutex
 	names   map[string]*Name
-	q       dueQueue
+	q       [3]dueQueue // hot, warm, everything else: a due hot name never waits behind cold backlog
 	wake    chan struct{}
 	started time.Time
 	stats   struct{ checks, errors, rateLimited, events int }
@@ -168,8 +170,18 @@ func (w *Watcher) Load() error {
 	for _, r := range rows {
 		name, tier, status := r[0], col(r, 1), col(r, 2)
 		keep[name] = true
-		if _, ok := w.names[name]; ok {
-			w.names[name].Tier = tier
+		if n, ok := w.names[name]; ok {
+			if n.Tier != tier {
+				// Promoted (or demoted): reschedule on the new interval right away
+				// instead of waiting for the slot booked on the old one.
+				old := w.every(n.Tier)
+				n.Tier = tier
+				if w.every(tier) < old {
+					w.push(n, now.Add(stagger(name, w.every(tier))))
+				} else {
+					w.push(n, now.Add(w.every(tier)))
+				}
+			}
 			continue
 		}
 		n := saved[name]
@@ -179,7 +191,7 @@ func (w *Watcher) Load() error {
 		n.Tier = tier
 		w.names[name] = n
 		// Stagger first checks across the tier interval so we don't burst on start.
-		heap.Push(&w.q, &item{name: name, due: now.Add(stagger(name, w.every(tier)))})
+		w.push(n, now.Add(stagger(name, w.every(tier))))
 	}
 	for name := range w.names {
 		if !keep[name] {
@@ -187,6 +199,38 @@ func (w *Watcher) Load() error {
 		}
 	}
 	return nil
+}
+
+func prio(tier string) int {
+	switch tier {
+	case "hot":
+		return 0
+	case "warm":
+		return 1
+	}
+	return 2
+}
+
+// push (re)schedules n; any item queued for it before is ignored when popped. w.mu held.
+func (w *Watcher) push(n *Name, due time.Time) {
+	n.gen++
+	heap.Push(&w.q[prio(n.Tier)], &item{name: n.Name, due: due, gen: n.gen, prio: prio(n.Tier)})
+}
+
+// next: the most important queue with something due (or -1 and how long to sleep).
+func (w *Watcher) next(now time.Time) (int, time.Duration) {
+	wait := time.Minute
+	for p := range w.q {
+		if w.q[p].Len() == 0 {
+			continue
+		}
+		d := w.q[p][0].due.Sub(now)
+		if d <= 0 {
+			return p, 0
+		}
+		wait = min(wait, d)
+	}
+	return -1, wait
 }
 
 func stagger(name string, every time.Duration) time.Duration {
@@ -217,18 +261,12 @@ func (w *Watcher) Run(ctx context.Context) error {
 
 	defer func() { close(jobs); wg.Wait(); w.save() }()
 	for {
+		// The most important queue with something due wins; else sleep until the
+		// earliest due item in any queue.
 		w.mu.Lock()
-		var next *item
-		if w.q.Len() > 0 {
-			next = w.q[0]
-		}
+		pick, wait := w.next(time.Now())
 		w.mu.Unlock()
-
-		wait := time.Minute
-		if next != nil {
-			wait = time.Until(next.due)
-		}
-		if wait > 0 {
+		if pick < 0 {
 			select {
 			case <-ctx.Done():
 				return nil
@@ -239,13 +277,14 @@ func (w *Watcher) Run(ctx context.Context) error {
 			}
 		}
 		w.mu.Lock()
-		it := heap.Pop(&w.q).(*item)
-		if lag := time.Since(it.due); lag > 0 {
-			w.met.add(func(m *minute) { m.maxLag = max(m.maxLag, lag) })
-		}
+		it := heap.Pop(&w.q[pick]).(*item)
 		n, ok := w.names[it.name]
+		ok = ok && n.gen == it.gen // stale item from before a reschedule / removal
 		if ok {
-			heap.Push(&w.q, &item{name: it.name, due: time.Now().Add(w.every(n.Tier))})
+			if lag := time.Since(it.due); lag > 0 && it.prio < 2 { // cold backlog is fine
+				w.met.add(func(m *minute) { m.maxLag = max(m.maxLag, lag) })
+			}
+			w.push(n, time.Now().Add(w.every(n.Tier)))
 		}
 		w.mu.Unlock()
 		if !ok {
@@ -592,6 +631,8 @@ func writeAtomic(path string, b []byte) {
 type item struct {
 	name string
 	due  time.Time
+	gen  int
+	prio int
 }
 type dueQueue []*item
 
