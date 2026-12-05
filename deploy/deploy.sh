@@ -9,7 +9,9 @@
 # (claims, holders, watch progress, classification log) is never overwritten.
 #
 # IMPORTANT: once the hunter runs on the server, don't run `./sweep watch/verify/claim`
-# on your Mac with the same data/tg.session — two clients on one session can get it revoked.
+# on your Mac with the same data/tg*.session — two clients on one session can get it revoked.
+# Adding an account: put TG2_API_ID/TG2_API_HASH/TG2_PHONE in .env, `./sweep login -account 2`
+# on your Mac (creates data/tg2.session), then re-run this script. Never use it locally again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export COPYFILE_DISABLE=1   # no macOS ._ files in the tarballs
@@ -70,8 +72,12 @@ cp targets.txt "$DATA/"
 cp data/pool/targets.txt data/pool/meta.tsv "$DATA/data/pool/" 2>/dev/null || true
 cp data/freq.tsv "$DATA/data/" 2>/dev/null || true
 if [ "$ROLE" = hunter ]; then
-  for f in huntable.txt unhuntable.txt watchlist.txt ranked.tsv verified.tsv state.json holders.json claimed.txt profiles.json recheck.json tg.session; do
+  for f in huntable.txt unhuntable.txt watchlist.txt ranked.tsv verified.tsv state.json claimed.txt profiles.json recheck.json; do
     [ -f "data/$f" ] && cp "data/$f" "$DATA/data/"
+  done
+  # Every Telegram account: tg.session (TG_*), tg2.session (TG2_*), ... and their holders.
+  for f in data/tg*.session data/holders*.json; do
+    [ -f "$f" ] && cp "$f" "$DATA/data/"
   done
   cp data/pool/huntable.txt data/pool/unhuntable.txt "$DATA/data/pool/" 2>/dev/null || true
 else
@@ -83,7 +89,7 @@ echo "==> upload"
 $SSH "$S systemctl stop $UNIT 2>/dev/null || true"
 tar --no-xattrs -C "$STAGE" -czf - . | $SSH "$S mkdir -p /opt/sweep && $S tar -C /opt/sweep -xzf - && $S mv /opt/sweep/$UNIT.service /etc/systemd/system/$UNIT.service && $S chown root:root /etc/systemd/system/$UNIT.service"
 tar --no-xattrs -C "$DATA" -czf - . | $SSH "$S tar -C /opt/sweep --skip-old-files -xzf -"
-$SSH "$S chown -R sweep:sweep /opt/sweep && $S chmod 600 /opt/sweep/.env; $S chmod 600 /opt/sweep/data/tg.session 2>/dev/null; $S chmod 755 /opt/sweep/sweep"
+$SSH "$S chown -R sweep:sweep /opt/sweep && $S chmod 600 /opt/sweep/.env; $S sh -c 'chmod 600 /opt/sweep/data/tg*.session' 2>/dev/null; $S chmod 755 /opt/sweep/sweep"
 
 echo "==> start"
 $SSH "$S systemctl daemon-reload && $S systemctl enable --now $UNIT && sleep 4 && $S systemctl --no-pager --lines=8 status $UNIT"

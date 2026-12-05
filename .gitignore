@@ -7,7 +7,8 @@ data/*.tmp
 data/state.json
 data/stats.txt
 data/events.log
-data/holders.json
+data/holders*.json
+data/tg-budget.json
 data/profiles.json
 data/*.log
 data/pool/*.log
