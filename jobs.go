@@ -20,7 +20,7 @@ import (
 )
 
 // pingLoop keeps Session.Health fresh so a dead/revoked session raises an alert.
-func pingLoop(ctx context.Context, s *tgx.Session) {
+func pingLoop(ctx context.Context, s *tgPool) {
 	s.Ping(ctx)
 	t := time.NewTicker(5 * time.Minute)
 	defer t.Stop()
@@ -120,7 +120,7 @@ func (r *recheck) save() {
 	os.Rename(r.path()+".tmp", r.path())
 }
 
-func (r *recheck) loop(ctx context.Context, every time.Duration, s *tgx.Session, auth watch.Authority, j *watch.Journal, logger *log.Logger, emit func(context.Context, watch.Event)) {
+func (r *recheck) loop(ctx context.Context, every time.Duration, p *tgPool, claimIt bool, auth watch.Authority, j *watch.Journal, logger *log.Logger, emit func(context.Context, watch.Event)) {
 	if b, err := os.ReadFile(r.path()); err == nil {
 		json.Unmarshal(b, &r.State)
 	}
@@ -148,6 +148,15 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, s *tgx.Session,
 				name = n
 			}
 		}
+		r.mu.Unlock()
+
+		// Leftover budget only (the pool keeps most of each account's daily allowance
+		// for real drops); with nothing to spare, try again next tick.
+		v, _, err := p.Check(ctx, name, forRecheck)
+		if errors.Is(err, errNoBudget) {
+			continue
+		}
+		r.mu.Lock()
 		if !r.State.Seen[name].IsZero() && r.State.Cursor >= len(names) {
 			r.State.Cursor = 0
 			r.State.Cycles++
@@ -156,30 +165,20 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, s *tgx.Session,
 		r.State.Seen[name] = time.Now().UTC()
 		r.State.Last = time.Now().UTC()
 		r.mu.Unlock()
-
-		// Own budget: ask Telegram directly; only a real "free" goes to the claim path.
-		v, err := s.Check(ctx, name)
-		var fw tgx.FloodWaitError
-		if errors.As(err, &fw) {
-			logger.Printf("recheck: telegram flood wait %s, pausing", fw.Wait)
-			j.Write("recheck", map[string]any{"name": name, "flood_wait_s": int(fw.Wait.Seconds())})
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(fw.Wait + time.Second):
-			}
-			continue
-		}
 		if err != nil {
 			j.Write("recheck", map[string]any{"name": name, "err": err.Error()})
+			r.save()
 			continue
 		}
 		out, detail := watch.OutUnhuntable, "telegram: "+string(v)
 		switch v {
 		case tgx.Free:
-			out, detail = auth(ctx, name, "reserved")
-			if out == watch.OutDeferred { // already verified free above: alert anyway
-				out, detail = watch.OutFree, "FREE (verified by Telegram), not claimed: "+detail+" — claim it by hand"
+			out, detail = watch.OutFree, "FREE (verified by Telegram), released from reservation"
+			if claimIt {
+				out, detail = auth(ctx, name, "reserved")
+				if out == watch.OutDeferred { // already verified free above: alert anyway
+					out, detail = watch.OutFree, "FREE (verified by Telegram), not claimed: "+detail+" — claim it by hand"
+				}
 			}
 		case tgx.Occupied:
 			out = watch.OutOccupied

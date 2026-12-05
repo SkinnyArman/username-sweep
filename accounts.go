@@ -1,0 +1,288 @@
+package main
+
+// tgPool spreads Telegram calls over every logged-in account while keeping each one
+// well inside what Telegram tolerates.
+//
+// What we learned the hard way: account.checkUsername has a daily allowance per
+// account. Around 500-900 calls in a few hours earned a ~20 hour FLOOD_WAIT, which
+// blinded drop verification for the rest of the day. So each account gets:
+//   - a rolling 24h budget (-tg-per-day), persisted so restarts can't reset it;
+//   - an hourly cap for background work (-max-tg-per-hour) so it's spread out;
+//   - priorities: a fresh drop may use the whole budget, hidden-holder re-asks
+//     75% of it, the reserved re-check only 40%;
+//   - any FLOOD_WAIT parks that account until it expires; the others carry on.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"usernamesweep/internal/tgx"
+)
+
+type purpose int
+
+const (
+	forDrop    purpose = iota // a watched name just went empty: top priority
+	forHidden                 // re-asking a name whose holder has a hidden profile
+	forRecheck                // reserved re-check: leftover budget only
+)
+
+func (p purpose) share() float64 {
+	switch p {
+	case forHidden:
+		return 0.75
+	case forRecheck:
+		return 0.40
+	}
+	return 1
+}
+
+var errNoBudget = errors.New("no Telegram account has budget left right now")
+
+type tgAccount struct {
+	s *tgx.Session
+	// persisted
+	Calls           []time.Time `json:"calls"` // checkUsername calls in the last 24h
+	FloodUntil      time.Time   `json:"flood_until,omitempty"`
+	ClaimFloodUntil time.Time   `json:"claim_flood_until,omitempty"`
+	FullAt          time.Time   `json:"full_at,omitempty"` // out of public-channel slots
+}
+
+func (a *tgAccount) n() int { return a.s.Account() }
+
+func (a *tgAccount) used(d time.Duration) int {
+	cut := time.Now().Add(-d)
+	i := sort.Search(len(a.Calls), func(i int) bool { return a.Calls[i].After(cut) })
+	return len(a.Calls) - i
+}
+
+func (a *tgAccount) full() bool { return !a.FullAt.IsZero() && time.Since(a.FullAt) < 6*time.Hour }
+
+type tgPool struct {
+	path    string
+	perDay  int
+	perHour int
+	logger  *log.Logger
+	alert   func(string)
+
+	mu    sync.Mutex
+	accts []*tgAccount
+}
+
+func newPool(path string, sessions []*tgx.Session, perDay, perHour int, logger *log.Logger, alert func(string)) *tgPool {
+	p := &tgPool{path: path, perDay: perDay, perHour: perHour, logger: logger, alert: alert}
+	saved := map[int]*tgAccount{}
+	if b, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(b, &saved)
+	}
+	for _, s := range sessions {
+		a := &tgAccount{s: s}
+		if old, ok := saved[s.Account()]; ok {
+			a.Calls, a.FloodUntil, a.ClaimFloodUntil, a.FullAt = old.Calls, old.FloodUntil, old.ClaimFloodUntil, old.FullAt
+		}
+		p.accts = append(p.accts, a)
+	}
+	return p
+}
+
+func (p *tgPool) saveLocked() {
+	m := map[int]*tgAccount{}
+	for _, a := range p.accts {
+		if cut := sort.Search(len(a.Calls), func(i int) bool { return time.Since(a.Calls[i]) < 24*time.Hour }); cut > 0 {
+			a.Calls = append([]time.Time(nil), a.Calls[cut:]...)
+		}
+		m[a.n()] = a
+	}
+	b, _ := json.MarshalIndent(m, "", " ")
+	os.WriteFile(p.path+".tmp", b, 0o644)
+	os.Rename(p.path+".tmp", p.path)
+}
+
+// reserve picks the least-used account allowed to make a call for purpose and books
+// the call against its budget. skip: accounts already tried for this request.
+func (p *tgPool) reserve(why purpose, skip map[*tgAccount]bool) *tgAccount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	limit := int(float64(p.perDay) * why.share())
+	var best *tgAccount
+	for _, a := range p.accts {
+		if skip[a] || now.Before(a.FloodUntil) || a.used(24*time.Hour) >= limit {
+			continue
+		}
+		if why != forDrop && a.used(time.Hour) >= p.perHour {
+			continue
+		}
+		if best == nil || a.used(24*time.Hour) < best.used(24*time.Hour) {
+			best = a
+		}
+	}
+	if best != nil {
+		best.Calls = append(best.Calls, now)
+		p.saveLocked()
+	}
+	return best
+}
+
+func (p *tgPool) flood(a *tgAccount, wait time.Duration, claim bool) {
+	p.mu.Lock()
+	until := time.Now().Add(wait + 5*time.Second)
+	if claim {
+		a.ClaimFloodUntil = until
+	} else {
+		a.FloodUntil = until
+	}
+	p.saveLocked()
+	p.mu.Unlock()
+	what := "name checks"
+	if claim {
+		what = "claims"
+	}
+	p.logger.Printf("account %d: Telegram paused %s for %s (FLOOD_WAIT)", a.n(), what, wait.Round(time.Second))
+	if wait >= time.Hour && p.alert != nil {
+		p.alert(fmt.Sprintf("⏳ account %d: Telegram paused %s for %s. Other accounts take over meanwhile.", a.n(), what, wait.Round(time.Minute)))
+	}
+}
+
+// Check asks Telegram about name on the best available account, moving on to the
+// next account if one is flood-waited.
+func (p *tgPool) Check(ctx context.Context, name string, why purpose) (tgx.Verdict, *tgAccount, error) {
+	tried := map[*tgAccount]bool{}
+	for {
+		a := p.reserve(why, tried)
+		if a == nil {
+			return "", nil, errNoBudget
+		}
+		tried[a] = true
+		v, err := a.s.Check(ctx, name)
+		var fw tgx.FloodWaitError
+		if errors.As(err, &fw) {
+			p.flood(a, fw.Wait, false)
+			continue
+		}
+		return v, a, err
+	}
+}
+
+// Claim parks name on a holder channel, preferring account first (the one that just
+// saw it free), then any other account with slots. Returns tgx.ErrNoSlots when every
+// account is full.
+func (p *tgPool) Claim(ctx context.Context, name string, first *tgAccount) (tgx.Holder, *tgAccount, error) {
+	p.mu.Lock()
+	order := append([]*tgAccount(nil), p.accts...)
+	p.mu.Unlock()
+	sort.SliceStable(order, func(i, j int) bool { return order[i] == first && order[j] != first })
+	lastErr := tgx.ErrNoSlots
+	for _, a := range order {
+		p.mu.Lock()
+		skip := a.full() || time.Now().Before(a.ClaimFloodUntil)
+		p.mu.Unlock()
+		if skip {
+			continue
+		}
+		h, err := a.s.Claim(ctx, name)
+		var fw tgx.FloodWaitError
+		switch {
+		case err == nil:
+			return h, a, nil
+		case errors.Is(err, tgx.ErrNoSlots):
+			p.mu.Lock()
+			a.FullAt = time.Now()
+			p.saveLocked()
+			p.mu.Unlock()
+			p.logger.Printf("account %d: out of public-channel slots", a.n())
+		case errors.As(err, &fw):
+			p.flood(a, fw.Wait, true)
+			lastErr = err
+		default:
+			return tgx.Holder{}, a, err // taken / not claimable / network: don't retry elsewhere
+		}
+	}
+	return tgx.Holder{}, nil, lastErr
+}
+
+// EnsureSpare keeps one empty holder channel ready on every account with slots.
+func (p *tgPool) EnsureSpare(ctx context.Context) error {
+	var errs []string
+	allFull := true
+	for _, a := range p.accts {
+		if a.full() {
+			continue
+		}
+		if err := a.s.EnsureSpare(ctx, 1); err != nil {
+			if errors.Is(err, tgx.ErrNoSlots) {
+				p.mu.Lock()
+				a.FullAt = time.Now()
+				p.saveLocked()
+				p.mu.Unlock()
+				continue
+			}
+			errs = append(errs, fmt.Sprintf("account %d: %v", a.n(), err))
+		}
+		allFull = false
+	}
+	if allFull {
+		return tgx.ErrNoSlots
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func (p *tgPool) Spare() (n int) {
+	for _, a := range p.accts {
+		n += a.s.Spare()
+	}
+	return n
+}
+
+func (p *tgPool) Claimed() (n int) {
+	for _, a := range p.accts {
+		n += len(a.s.Claimed())
+	}
+	return n
+}
+
+func (p *tgPool) Ping(ctx context.Context) {
+	for _, a := range p.accts {
+		a.s.Ping(ctx)
+	}
+}
+
+// Health: one entry per account with a dead/unreachable session.
+func (p *tgPool) Health() map[string]string {
+	out := map[string]string{}
+	for _, a := range p.accts {
+		if h := a.s.Health(); h != "" {
+			out[fmt.Sprintf("telegram account %d", a.n())] = h
+		}
+	}
+	return out
+}
+
+// Status: "acct 1: 12/250 today · acct 2: paused 3h ..." for the digest and report.
+func (p *tgPool) Status() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var parts []string
+	for _, a := range p.accts {
+		s := fmt.Sprintf("acct %d: %d/%d checks today, %d claimed", a.n(), a.used(24*time.Hour), p.perDay, len(a.s.Claimed()))
+		if d := time.Until(a.FloodUntil); d > 0 {
+			s += fmt.Sprintf(", paused %s", d.Round(time.Minute))
+		}
+		if a.full() {
+			s += ", slots full"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, " · ")
+}

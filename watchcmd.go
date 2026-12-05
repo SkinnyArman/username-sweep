@@ -28,11 +28,11 @@ func watchCmd(args []string) {
 	perMin := fs.Float64("per-min", 20, "max t.me/Fragment requests per minute")
 	workers := fs.Int("c", 4, "concurrent workers")
 	confirm := fs.Duration("confirm-after", 15*time.Second, "no-login mode: wait before re-checking a suspected drop")
-	sess := fs.String("session", "data/tg.session", "Telegram session (enables instant verify + auto-claim)")
 	claim := fs.Bool("claim", true, "auto-claim verified-free names onto holder channels (needs a session)")
 	claimTiers := fs.String("claim-tiers", "all", "tiers to auto-claim (comma list, or \"all\"); other tiers only alert")
 	maxClaims := fs.Int("max-claims-day", 0, "auto-claim cap per 24h (0 = no cap)")
-	maxAsks := fs.Int("max-tg-per-hour", 20, "cap on Telegram check/claim calls per hour (protects the account)")
+	maxAsks := fs.Int("max-tg-per-hour", 20, "per account: background Telegram checks per hour (fresh drops may exceed it)")
+	perDay := fs.Int("tg-per-day", 250, "per account: Telegram name checks per rolling 24h (checkUsername has a small daily allowance)")
 	maxPerMin := fs.Float64("max-per-min", 0, "adaptive rate may climb up to this many req/min (0 = fixed at -per-min)")
 	reportAt := fs.String("report-at", "23:30", "local time for the end-of-day report to the bot")
 	tz := fs.String("tz", "Europe/Berlin", "timezone for the report")
@@ -60,6 +60,10 @@ func watchCmd(args []string) {
 		}
 	}
 
+	// "all" means the watched tiers; names freed from Telegram's reservation (tier
+	// "reserved") were never wanted by anyone, so they'd only fill the ~10 public-channel
+	// slots per account. Claim those only if asked for by name.
+	claimTier := func(t string) bool { return tiersOK[t] || (allTiers && t != "reserved") }
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	bot := notify.FromEnv()
 	freed := &digest{}
@@ -71,34 +75,39 @@ func watchCmd(args []string) {
 	defer stop()
 
 	var authority watch.Authority
-	var session *tgx.Session
-	if _, err := os.Stat(*sess); err == nil {
-		cfg, err := tgx.LoadConfig(*sess)
-		if err != nil {
-			fatal(err)
+	var pool *tgPool
+	if accts := tgx.Accounts(*dir); len(accts) > 0 {
+		var sessions []*tgx.Session
+		for _, n := range accts {
+			cfg, _ := tgx.LoadAccount(*dir, n)
+			_, holders := tgx.AccountFiles(*dir, n)
+			lp := func(f string, a ...any) { logger.Printf(fmt.Sprintf("[acct %d] ", n)+f, a...) }
+			s, err := tgx.StartSession(ctx, cfg, holders, lp)
+			if err != nil {
+				// One broken account shouldn't stop the others.
+				logger.Printf("telegram account %d: %v (skipped)", n, err)
+				bot.Send(ctx, fmt.Sprintf("⚠️ Telegram account %d could not connect: %v — running without it", n, err))
+				continue
+			}
+			sessions = append(sessions, s)
 		}
-		session, err = tgx.StartSession(ctx, cfg, *dir+"/holders.json", logger.Printf)
-		if err != nil {
-			fatal(fmt.Errorf("telegram session: %w", err))
+		if len(sessions) == 0 {
+			fatal(errors.New("no Telegram account could connect"))
 		}
+		pool = newPool(*dir+"/tg-budget.json", sessions, *perDay, *maxAsks, logger, func(m string) { bot.Send(ctx, m) })
 		slotsFull := slotNotifier(bot, logger)
 		if *claim {
-			if err := session.EnsureSpare(ctx, 1); err != nil {
-				logger.Printf("could not prepare a holder channel (will retry on claim): %v", err)
+			if err := pool.EnsureSpare(ctx); err != nil {
+				logger.Printf("could not prepare holder channels (will retry on claim): %v", err)
 				if errors.Is(err, tgx.ErrNoSlots) {
 					slotsFull(ctx, "")
 				}
 			}
 		}
-		authority = newAuthority(session, *claim, func(t string) bool {
-			// "all" means the watched tiers; names freed from Telegram's reservation
-			// (tier "reserved") were never wanted by anyone, so they'd only fill the
-			// ~10 public-channel slots. Claim those only if asked for by name.
-			return tiersOK[t] || (allTiers && t != "reserved")
-		}, *maxClaims, *maxAsks, logger, slotsFull)
-		go pingLoop(ctx, session)
-		logger.Printf("telegram connected: drops are verified instantly; auto-claim=%v tiers=%s cap=%d/day, spare holders=%d",
-			*claim, *claimTiers, *maxClaims, session.Spare())
+		authority = newAuthority(pool, *claim, claimTier, *maxClaims, logger, slotsFull)
+		go pingLoop(ctx, pool)
+		logger.Printf("telegram: %d account(s) connected, %d checks/day each; auto-claim=%v tiers=%s cap=%d/day, spare holders=%d",
+			len(sessions), *perDay, *claim, *claimTiers, *maxClaims, pool.Spare())
 	} else {
 		logger.Print("no telegram session: drops are confirmed via t.me + Fragment only (run ./sweep login to enable claiming)")
 	}
@@ -134,19 +143,16 @@ func watchCmd(args []string) {
 			}
 		},
 		ExtraHealth: func() map[string]string {
-			if session == nil {
+			if pool == nil {
 				return nil
 			}
-			if h := session.Health(); h != "" {
-				return map[string]string{"telegram": h}
-			}
-			return nil
+			return pool.Health()
 		},
 		DigestExtra: func() string {
-			if session == nil {
+			if pool == nil {
 				return "telegram: not logged in (alert-only)"
 			}
-			return fmt.Sprintf("claimed so far %d · spare holder channels %d · %s", len(session.Claimed()), session.Spare(), rc.status())
+			return fmt.Sprintf("claimed so far %d · spare holder channels %d · %s · %s", pool.Claimed(), pool.Spare(), pool.Status(), rc.status())
 		},
 		DataDir:      *dir,
 		ListFile:     *list,
@@ -177,8 +183,9 @@ func watchCmd(args []string) {
 		fatal(err)
 	}
 	mode := "alert-only (no login)"
-	if session != nil {
-		mode = fmt.Sprintf("logged in, auto-claim %v for %s (max %d/day)", *claim, *claimTiers, *maxClaims)
+	if pool != nil {
+		mode = fmt.Sprintf("%d Telegram account(s) (%d name checks/day each), auto-claim %v for %s, spare holders %d",
+			len(pool.accts), *perDay, *claim, *claimTiers, pool.Spare())
 	}
 	logger.Printf("watching (rate %.0f/min, adaptive up to %.0f/min, tiers %s). live stats: %s/stats.txt, logs: %s/logs", *perMin, max(*perMin, *maxPerMin), *intervals, *dir, *dir)
 	if err := bot.Send(ctx, "👀 sweep watcher started — "+mode); err != nil {
@@ -191,9 +198,9 @@ func watchCmd(args []string) {
 	} else if *rankEvery > 0 {
 		go rankLoop(ctx, *rankEvery, *rankArgs, journal, logger)
 	}
-	if session != nil && *recheckEvery > 0 {
+	if pool != nil && *recheckEvery > 0 {
 		// Released reserved names go through the watcher's events: alert, claimed.txt, report.
-		go rc.loop(ctx, *recheckEvery, session, authority, journal, logger, w.Emit)
+		go rc.loop(ctx, *recheckEvery, pool, claimTier("reserved"), authority, journal, logger, w.Emit)
 	}
 	go freed.loop(ctx, time.Hour, func(m string) {
 		if err := bot.Send(ctx, m); err != nil {
@@ -206,39 +213,33 @@ func watchCmd(args []string) {
 	logger.Print("stopped; state saved")
 }
 
-// newAuthority builds the "ask Telegram / claim" step with daily and hourly caps.
-func newAuthority(s *tgx.Session, claim bool, tierOK func(string) bool, maxClaims, maxAsks int, logger *log.Logger, slotsFull func(context.Context, string)) watch.Authority {
+// newAuthority builds the "ask Telegram / claim" step on top of the account pool
+// (which enforces the per-account budgets and flood waits).
+func newAuthority(p *tgPool, claim bool, tierOK func(string) bool, maxClaims int, logger *log.Logger, slotsFull func(context.Context, string)) watch.Authority {
 	var mu sync.Mutex
-	var asks, claims []time.Time
-	within := func(ts []time.Time, d time.Duration) []time.Time {
-		cut := time.Now().Add(-d)
-		out := ts[:0]
-		for _, t := range ts {
-			if t.After(cut) {
-				out = append(out, t)
-			}
-		}
-		return out
-	}
+	var claims []time.Time
 	return func(ctx context.Context, name, tier string) (watch.Outcome, string) {
 		mu.Lock()
-		asks = within(asks, time.Hour)
-		claims = within(claims, 24*time.Hour)
-		if len(asks) >= maxAsks {
-			mu.Unlock()
-			return watch.OutDeferred, "hourly Telegram budget used up"
+		cut := time.Now().Add(-24 * time.Hour)
+		for len(claims) > 0 && claims[0].Before(cut) {
+			claims = claims[1:]
 		}
-		asks = append(asks, time.Now())
 		canClaim := claim && tierOK(tier) && (maxClaims <= 0 || len(claims) < maxClaims)
 		mu.Unlock()
 
+		why := forDrop
+		if watch.IsHiddenReask(ctx) {
+			why = forHidden
+		}
 		// Ask first (cheap, read-only). Most names that look empty on t.me are held by
 		// accounts with hidden profiles; trying to claim each of those would burn
 		// updateUsername calls and invite flood waits.
-		v, err := s.Check(ctx, name)
+		v, acct, err := p.Check(ctx, name, why)
 		if err != nil {
-			logger.Printf("authority %s: telegram check failed: %v (will retry)", name, err)
-			return watch.OutDeferred, "telegram check failed: " + err.Error()
+			if !errors.Is(err, errNoBudget) {
+				logger.Printf("authority %s: telegram check failed: %v (will retry)", name, err)
+			}
+			return watch.OutDeferred, err.Error()
 		}
 		switch v {
 		case tgx.Occupied:
@@ -255,36 +256,34 @@ func newAuthority(s *tgx.Session, claim bool, tierOK func(string) bool, maxClaim
 			}
 			return watch.OutFree, "FREE (verified by Telegram) — claimable now (" + why + "). ./sweep claim " + name
 		}
-		h, err := s.Claim(ctx, name)
+		h, by, err := p.Claim(ctx, name, acct)
 		switch {
 		case err == nil:
 			mu.Lock()
 			claims = append(claims, time.Now())
 			mu.Unlock()
 			go func() {
-				if err := s.EnsureSpare(context.Background(), 1); err != nil {
+				if err := p.EnsureSpare(context.Background()); err != nil {
 					logger.Printf("prepare next holder: %v", err)
 					if errors.Is(err, tgx.ErrNoSlots) {
 						slotsFull(context.Background(), "")
 					}
 				}
 			}()
-			return watch.OutClaimed, fmt.Sprintf("parked on your channel %d — it's yours", h.ID)
+			return watch.OutClaimed, fmt.Sprintf("parked on your channel %d (account %d) — it's yours", h.ID, by.n())
 		case errors.Is(err, tgx.ErrTaken):
 			return watch.OutOccupied, "telegram: taken by someone else first"
 		case errors.Is(err, tgx.ErrNotHere):
 			return watch.OutUnhuntable, "telegram: reserved or Fragment-only"
 		case errors.Is(err, tgx.ErrNoSlots):
 			slotsFull(ctx, name)
-			return watch.OutFree, "FREE (verified) but this account has no public-channel slots left — claim it by hand NOW"
+			return watch.OutFree, "FREE (verified) but every account is out of public-channel slots — claim it by hand NOW"
 		default:
 			return watch.OutFree, "FREE (verified) but claim failed: " + err.Error() + " — claim it by hand NOW"
 		}
 	}
 }
 
-// slotNotifier tells you (at most every 6h, or whenever a free name is being missed) that
-// the account can't hold more public usernames.
 func slotNotifier(bot *notify.Bot, logger *log.Logger) func(context.Context, string) {
 	var mu sync.Mutex
 	var last time.Time
@@ -296,7 +295,7 @@ func slotNotifier(bot *notify.Bot, logger *log.Logger) func(context.Context, str
 		}
 		last = time.Now()
 		mu.Unlock()
-		msg := "🚫 OUT OF SLOTS: this account can't own more public channels, so sweep can't take more names.\nFree a slot (delete a holder you don't want) or log in another account."
+		msg := "🚫 OUT OF SLOTS: every account is at its public-channel limit, so sweep can't take more names.\nFree a slot (delete a holder you don't want) or add another account."
 		if missed != "" {
 			msg += "\n\nMissing right now: @" + missed + " is FREE — grab it by hand: https://t.me/" + missed
 		}
