@@ -179,7 +179,8 @@ func (w *Watcher) health(ctx context.Context) {
 	if l := w.met.sum(30 * time.Minute).limited; l >= 3 {
 		conds["ratelimit"] = fmt.Sprintf("rate-limited %d times in 30 min; now %.0f req/min", l, float64(w.lim.Limit())*60)
 	}
-	if t.maxLag > 2*hot && hot > 0 {
+	// Restarts leave a short backlog; only a real, sustained delay is worth a message.
+	if hot > 0 && time.Since(w.started) > 15*time.Minute && t.maxLag > max(2*hot, 5*time.Minute) {
 		conds["lag"] = fmt.Sprintf("falling behind: oldest due check was %s late (hot interval %s) — rate cap too low for the list", t.maxLag.Round(time.Second), hot)
 	}
 	for k, v := range w.extraHealth() {

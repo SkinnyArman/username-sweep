@@ -34,6 +34,9 @@ type Name struct {
 	// Hidden: t.me shows nothing but Telegram says occupied (deleted/banned/hidden holder).
 	Hidden      bool      `json:"hidden,omitempty"`
 	AuthorityAt time.Time `json:"authority_at,omitempty"`
+	// SeenProfile: this hunter has seen a t.me profile for the name. Only then is
+	// "t.me empty" a fresh drop; otherwise the holder was hidden all along.
+	SeenProfile bool `json:"seen_profile,omitempty"`
 }
 
 // Outcome is what the authority (a logged-in Telegram session) decided about a suspected drop.
@@ -341,6 +344,9 @@ func (w *Watcher) checkOne(ctx context.Context, name string) {
 	}
 	was := n.Occupied
 	tier := n.Tier
+	if occ {
+		n.SeenProfile = true
+	}
 	if occ && !was {
 		n.Occupied, n.Changes, n.LastChange = true, n.Changes+1, time.Now()
 	}
@@ -405,7 +411,7 @@ func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 		w.mu.Unlock()
 		return
 	}
-	hidden := n.Hidden
+	hidden := n.Hidden || !n.SeenProfile // low priority unless we watched a profile vanish
 	n.AuthorityAt = time.Now()
 	w.mu.Unlock()
 
