@@ -11,6 +11,7 @@ import (
 )
 
 func testPool(t *testing.T, n, perDay, perHour int) *tgPool {
+	minGap = 0
 	var ss []*tgx.Session
 	for i := 0; i < n; i++ {
 		ss = append(ss, &tgx.Session{})
@@ -55,5 +56,14 @@ func TestFloodSkipsAccount(t *testing.T) {
 		if a := p.reserve(forDrop, nil); a != p.accts[1] {
 			t.Fatal("flooded account was picked")
 		}
+	}
+}
+
+func TestMinGap(t *testing.T) {
+	p := testPool(t, 2, 10, 100)
+	minGap = time.Hour
+	defer func() { minGap = 0 }()
+	if got := count(p, forDrop); got != 2 { // one call per account until the gap passes
+		t.Fatalf("got %d calls inside the gap, want 2", got)
 	}
 }

@@ -10,6 +10,8 @@ package main
 //   - an hourly cap for background work (-max-tg-per-hour) so it's spread out;
 //   - priorities: a fresh drop may use the whole budget, hidden-holder re-asks
 //     75% of it, the reserved re-check only 40%;
+//   - at least minGap between calls on one account (bursts of ~20 quick calls earn
+//     short FLOOD_WAITs);
 //   - any FLOOD_WAIT parks that account until it expires; the others carry on.
 
 import (
@@ -47,6 +49,9 @@ func (p purpose) share() float64 {
 
 var errNoBudget = errors.New("no Telegram account has budget left right now")
 
+// minGap spaces calls on one account; a fresh drop waits up to dropWait for a slot.
+var minGap, dropWait = 2 * time.Second, 5 * time.Second
+
 type tgAccount struct {
 	s *tgx.Session
 	// persisted
@@ -54,6 +59,7 @@ type tgAccount struct {
 	FloodUntil      time.Time   `json:"flood_until,omitempty"`
 	ClaimFloodUntil time.Time   `json:"claim_flood_until,omitempty"`
 	FullAt          time.Time   `json:"full_at,omitempty"` // out of public-channel slots
+	last            time.Time   // last call (not persisted)
 }
 
 func (a *tgAccount) n() int { return a.s.Account() }
@@ -115,7 +121,7 @@ func (p *tgPool) reserve(why purpose, skip map[*tgAccount]bool) *tgAccount {
 	limit := int(float64(p.perDay) * why.share())
 	var best *tgAccount
 	for _, a := range p.accts {
-		if skip[a] || now.Before(a.FloodUntil) || a.used(24*time.Hour) >= limit {
+		if skip[a] || now.Before(a.FloodUntil) || now.Sub(a.last) < minGap || a.used(24*time.Hour) >= limit {
 			continue
 		}
 		if why != forDrop && a.used(time.Hour) >= p.perHour {
@@ -126,6 +132,7 @@ func (p *tgPool) reserve(why purpose, skip map[*tgAccount]bool) *tgAccount {
 		}
 	}
 	if best != nil {
+		best.last = now
 		best.Calls = append(best.Calls, now)
 		p.saveLocked()
 	}
@@ -156,8 +163,18 @@ func (p *tgPool) flood(a *tgAccount, wait time.Duration, claim bool) {
 // next account if one is flood-waited.
 func (p *tgPool) Check(ctx context.Context, name string, why purpose) (tgx.Verdict, *tgAccount, error) {
 	tried := map[*tgAccount]bool{}
+	deadline := time.Now().Add(dropWait)
 	for {
 		a := p.reserve(why, tried)
+		if a == nil && why == forDrop && time.Now().Before(deadline) {
+			// Accounts may just be spacing their calls: a real drop is worth a short wait.
+			select {
+			case <-ctx.Done():
+				return "", nil, ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+			continue
+		}
 		if a == nil {
 			return "", nil, errNoBudget
 		}
