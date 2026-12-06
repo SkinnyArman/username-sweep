@@ -60,6 +60,7 @@ func ratetestCmd(args []string) {
 	}
 	var rows []row
 	var next atomic.Int64
+	var lastErr atomic.Value // last request error, shown in the report
 	report := func(final string) string {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "🧪 t.me rate test %s (range %s)\n\n", *label, os.Getenv("SWEEP_IPV6_PREFIX"))
@@ -75,6 +76,9 @@ func ratetestCmd(args []string) {
 				avg = r.ms / (r.ok + r.fake)
 			}
 			fmt.Fprintf(&sb, "%5d → %d · %d · %d · %.1f%%  (~%dms)\n", r.perMin, r.ok, r.fake, r.errs, pct, avg)
+		}
+		if e := lastErr.Load(); e != nil {
+			fmt.Fprintf(&sb, "last error: %.200s\n", e)
 		}
 		sb.WriteString("\n" + final)
 		return sb.String()
@@ -97,6 +101,9 @@ func ratetestCmd(args []string) {
 			go func() {
 				defer wg.Done()
 				for lim.Wait(stepCtx) == nil {
+					if lastErr.Load() != nil && r.errs > 0 && r.ok+r.fake == 0 && r.errs >= 5 {
+						return // nothing gets through: don't hammer for 8 minutes
+					}
 					name := names[int(next.Add(1))%len(names)]
 					start := time.Now()
 					body, _, err := c.Get(stepCtx, "https://t.me/"+name)
@@ -105,6 +112,7 @@ func ratetestCmd(args []string) {
 					case stepCtx.Err() != nil:
 					case err != nil:
 						r.errs++
+						lastErr.Store(err.Error())
 					case strings.Contains(body, "tgme_page_title"):
 						r.ok++
 						r.ms += time.Since(start).Milliseconds()
@@ -125,6 +133,11 @@ func ratetestCmd(args []string) {
 			share = float64(r.fake) / float64(tot)
 		}
 		fmt.Printf("%5d/min: honest %d fake %d errors %d (%.1f%% fake)\n", pm, r.ok, r.fake, r.errs, 100*share)
+		if tot == 0 || float64(r.errs) > float64(tot) {
+			// Mostly network errors: this says nothing about throttling.
+			verdict = fmt.Sprintf("❌ test FAILED at %d/min: %d errors vs %d answers — network problem, not a throttling result", pm, r.errs, tot)
+			break
+		}
 		if share > *maxFake {
 			if len(rows) > 1 {
 				verdict = fmt.Sprintf("➡️ throttling starts between %d and %d checks/min for one range", rows[len(rows)-2].perMin, pm)

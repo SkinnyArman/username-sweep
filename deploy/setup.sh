@@ -27,4 +27,7 @@ prefix=""
 if [ -n "$addr" ]; then
   prefix=$(python3 -c "import ipaddress,sys; i=ipaddress.ip_interface(sys.argv[1]); p=int(sys.argv[2]); print(i.network if i.network.prefixlen<=p else ipaddress.ip_network(f'{i.ip}/{p}',strict=False))" "$addr" "$plen")
 fi
+# Let processes send from any address in the block now (the services also do this on
+# every start, since the route doesn't survive a reboot).
+[ -n "$prefix" ] && ip -6 route replace local "$prefix" dev lo
 echo "SETUP_IPV6_PREFIX=${prefix}"
