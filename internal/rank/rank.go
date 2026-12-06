@@ -41,6 +41,15 @@ func Fetch(ctx context.Context, c *check.Client, wait func() error, name string)
 	if err != nil {
 		return p, err
 	}
+	if !strings.Contains(body, "tgme_page_title") {
+		// Held names that look empty: make sure t.me isn't throttling us (it serves
+		// empty pages instead of 429s), or we'd cache a fake "abandoned" profile.
+		if throttled, err := c.Throttled(ctx); err != nil {
+			return p, err
+		} else if throttled {
+			return p, check.ErrRateLimited
+		}
+	}
 	p.Photo = strings.Contains(body, `class="tgme_page_photo_image`)
 	p.Bio = strings.Contains(body, `class="tgme_page_description`)
 	btn := ""

@@ -165,6 +165,8 @@ func (c *Client) Fragment(ctx context.Context, name string) (FragmentStatus, err
 
 // TmeOccupied reports whether t.me/<name> shows a real user/channel/bot profile.
 // A free name renders a generic "Telegram: Contact @name" page with no profile title.
+// An empty page is only trusted if a canary channel still shows its profile; otherwise
+// t.me is throttling us and ErrRateLimited is returned.
 func (c *Client) TmeOccupied(ctx context.Context, name string) (bool, error) {
 	body, _, err := c.get(ctx, "https://t.me/"+name)
 	if err != nil {
@@ -174,5 +176,29 @@ func (c *Client) TmeOccupied(ctx context.Context, name string) (bool, error) {
 		// t.me serves its own page here (e.g. /login, /share): not a username at all.
 		return false, ErrReservedRoute
 	}
-	return strings.Contains(body, "tgme_page_title"), nil
+	if strings.Contains(body, "tgme_page_title") {
+		return true, nil
+	}
+	if throttled, err := c.Throttled(ctx); err != nil {
+		return false, err
+	} else if throttled {
+		return false, ErrRateLimited
+	}
+	return false, nil
+}
+
+// canaries are public channels that always exist and show a profile on t.me.
+var canaries = []string{"telegram", "durov", "tginfo", "nytimes"}
+
+// Throttled checks a canary channel. t.me doesn't answer 429 when it throttles an
+// address range: it serves the "nobody has this name" page instead, for every name.
+// So if a canary looks empty, every empty page from that moment is suspect.
+func (c *Client) Throttled(ctx context.Context) (bool, error) {
+	var b [1]byte
+	crand.Read(b[:])
+	body, _, err := c.get(ctx, "https://t.me/"+canaries[int(b[0])%len(canaries)])
+	if err != nil {
+		return false, err
+	}
+	return !strings.Contains(body, "tgme_page_title"), nil
 }

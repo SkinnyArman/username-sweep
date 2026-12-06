@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"usernamesweep/internal/check"
 	"usernamesweep/internal/rank"
 )
 
@@ -102,7 +103,20 @@ func rankCmd(args []string) {
 	c := httpClient()
 	tick := time.NewTicker(time.Duration(float64(time.Second) / *rps))
 	defer tick.Stop()
+	var mu sync.Mutex
+	var pauseUntil time.Time // t.me throttling us: everyone waits
+	throttled := 0
 	wait := func() error {
+		mu.Lock()
+		d := time.Until(pauseUntil)
+		mu.Unlock()
+		if d > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(d):
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -110,7 +124,6 @@ func rankCmd(args []string) {
 			return nil
 		}
 	}
-	var mu sync.Mutex
 	var wg sync.WaitGroup
 	jobs := make(chan string)
 	done := 0
@@ -130,6 +143,12 @@ func rankCmd(args []string) {
 				mu.Lock()
 				if err == nil {
 					cache[n] = p
+				} else if errors.Is(err, check.ErrRateLimited) {
+					throttled++
+					if time.Until(pauseUntil) <= 0 {
+						pauseUntil = time.Now().Add(2 * time.Minute)
+						fmt.Fprintf(os.Stderr, "  t.me is throttling us: pausing profile fetches 2 min (%d so far)\n", throttled)
+					}
 				}
 				done++
 				d := done

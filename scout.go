@@ -41,7 +41,7 @@ func scoutCmd(args []string) {
 	workers := fs.Int("c", 48, "concurrent workers")
 	staleAfter := fs.Duration("reclassify-after", 30*24*time.Hour, "re-classify names older than this")
 	publishEvery := fs.Duration("publish-every", 30*time.Minute, "rank + publish this often")
-	rankArgs := fs.String("rank-args", "-rps 8 -c 16 -hot 500 -warm 5000 -max-fetch 30000", "flags for each rank run")
+	rankArgs := fs.String("rank-args", "-rps 3 -c 16 -hot 500 -warm 5000 -max-fetch 30000", "flags for each rank run")
 	fs.Parse(args)
 
 	env.Load(".env")
