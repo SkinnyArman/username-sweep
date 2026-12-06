@@ -188,13 +188,26 @@ func (w *Watcher) health(ctx context.Context) {
 	}
 	w.mu.Lock()
 	var fire, clear []string
+	// Throttling and the lag it causes come and go for hours and need no action from
+	// the user: at most one message per 12h, and no "recovered" ping-pong.
+	slow := map[string]bool{"lag": true, "ratelimit": true}
 	for k, msg := range conds {
-		if time.Since(w.alerted[k]) >= AlertEvery {
+		every := AlertEvery
+		if slow[k] {
+			every = 12 * time.Hour
+		}
+		if time.Since(w.alerted[k]) >= every {
 			w.alerted[k] = time.Now()
 			fire = append(fire, "⚠️ "+k+": "+msg)
 		}
 	}
 	for k := range w.alerted {
+		if slow[k] {
+			if time.Since(w.alerted[k]) >= 12*time.Hour {
+				delete(w.alerted, k)
+			}
+			continue
+		}
 		if _, still := conds[k]; !still {
 			delete(w.alerted, k)
 			clear = append(clear, "✅ recovered: "+k)
