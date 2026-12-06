@@ -60,7 +60,7 @@ if [ "$ROLE" = hunter ] && ! grep -q '^SWEEP_WATCH_ARGS=' "$STAGE/.env"; then
 fi
 if [ "$ROLE" = scout ] && ! grep -q '^SWEEP_SCOUT_ARGS=' "$STAGE/.env"; then
   if [ -n "$PREFIX" ]; then
-    echo 'SWEEP_SCOUT_ARGS=-per-min 1000 -max-per-min 3000 -c 96' >> "$STAGE/.env"
+    echo 'SWEEP_SCOUT_ARGS=-per-min 200 -max-per-min 1500 -c 64' >> "$STAGE/.env"
   else
     echo 'SWEEP_SCOUT_ARGS=-per-min 20 -max-per-min 40 -c 4' >> "$STAGE/.env"
   fi
