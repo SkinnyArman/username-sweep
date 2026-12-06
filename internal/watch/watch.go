@@ -114,7 +114,7 @@ type Watcher struct {
 	q       [3]dueQueue // hot, warm, everything else: a due hot name never waits behind cold backlog
 	wake    chan struct{}
 	started time.Time
-	stats   struct{ checks, errors, rateLimited, events int }
+	stats   struct{ checks, errors, rateLimited, events, blips int }
 	recent  []Event
 	paused  time.Time // global pause until (after repeated 429s)
 
@@ -384,7 +384,9 @@ func (w *Watcher) checkOne(ctx context.Context, name string) {
 	was := n.Occupied
 	tier := n.Tier
 	if occ {
-		n.SeenProfile = true
+		// A profile is showing, so whatever Telegram said during an earlier blip, this
+		// name is not "hidden": a later empty page must be treated as a fresh drop.
+		n.SeenProfile, n.Hidden = true, false
 	}
 	if occ && !was {
 		n.Occupied, n.Changes, n.LastChange = true, n.Changes+1, time.Now()
@@ -402,6 +404,18 @@ func (w *Watcher) checkOne(ctx context.Context, name string) {
 // confirmDrop decides whether a held name that looks empty on t.me really dropped.
 func (w *Watcher) confirmDrop(ctx context.Context, name, tier string) {
 	if w.cfg.Authority != nil {
+		// t.me now and then serves a page without the profile for a moment. One more
+		// t.me look (new connection, new source IP) costs nothing; a Telegram check
+		// spends the accounts' small daily allowance.
+		for i := 0; i < 2; i++ {
+			occ, err := w.tme(ctx, name)
+			if err == nil && occ {
+				w.mu.Lock()
+				w.stats.blips++
+				w.mu.Unlock()
+				return
+			}
+		}
 		w.askAuthority(ctx, name, tier)
 		return
 	}
@@ -595,8 +609,8 @@ func (w *Watcher) save() {
 	up := time.Since(w.started)
 	var b strings.Builder
 	fmt.Fprintf(&b, "sweep watch — updated %s\n", time.Now().UTC().Format(time.RFC3339))
-	fmt.Fprintf(&b, "uptime %s | checks %d (%.1f/min) | errors %d | rate-limited %d | events %d\n",
-		up.Round(time.Second), stats.checks, float64(stats.checks)/max(up.Minutes(), 1/60.0), stats.errors, stats.rateLimited, stats.events)
+	fmt.Fprintf(&b, "uptime %s | checks %d (%.1f/min) | errors %d | rate-limited %d | events %d | t.me blips %d\n",
+		up.Round(time.Second), stats.checks, float64(stats.checks)/max(up.Minutes(), 1/60.0), stats.errors, stats.rateLimited, stats.events, stats.blips)
 	fmt.Fprintf(&b, "rate cap %.1f/min | planned load ~%.0f checks/day\n\n", perMin, dailyLoad)
 	fmt.Fprintf(&b, "%-8s %7s %9s %8s %10s %9s\n", "tier", "names", "every", "held", "empty/free", "checked")
 	tl := make([]string, 0, len(tiers))
