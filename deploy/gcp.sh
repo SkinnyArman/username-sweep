@@ -84,7 +84,7 @@ for want in ${DEPLOY_ROLES:-scout checker hunter}; do
     ip=$(ip_of "$vm" "$zone")
     echo -n "    waiting for SSH on $vm ($ip)"
     for _ in $(seq 1 30); do
-      ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "$SSH_USER@$ip" true 2>/dev/null && break
+      ssh -n -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "$SSH_USER@$ip" true 2>/dev/null && break
       echo -n "."; sleep 5
     done
     echo
