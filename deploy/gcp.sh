@@ -54,10 +54,12 @@ while read -r vm role zone subnet range type shard; do
     g compute networks subnets create "$subnet" --network sweep-net --region "$region" \
       --range "$range" --stack-type IPV4_IPV6 --ipv6-access-type EXTERNAL
 done <<<"$LAYOUT"
-g compute firewall-rules describe sweep-ssh >/dev/null 2>&1 ||
-  g compute firewall-rules create sweep-ssh --network sweep-net --allow tcp:22 --source-ranges 0.0.0.0/0
-g compute firewall-rules describe sweep-ssh6 >/dev/null 2>&1 ||
-  g compute firewall-rules create sweep-ssh6 --network sweep-net --allow tcp:22 --source-ranges ::/0
+for rule in "sweep-ssh 0.0.0.0/0" "sweep-ssh6 ::/0"; do
+  set -- $rule
+  g compute firewall-rules describe "$1" >/dev/null 2>&1 ||
+    g compute firewall-rules create "$1" --network sweep-net --allow tcp:22 --source-ranges "$2" >/dev/null 2>&1 ||
+    echo "    warning: couldn't check or create firewall rule $1 (fine if SSH to the VMs works)"
+done
 
 echo "==> bucket"
 gcloud storage buckets describe "gs://$BUCKET" --project "$PROJECT" >/dev/null 2>&1 ||
