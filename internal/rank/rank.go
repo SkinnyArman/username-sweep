@@ -176,7 +176,9 @@ func Value(name, category string, freqRank int) int {
 	case "names":
 		v += 8
 	case "pal5", "pal6":
-		v += 15 // memorable shape
+		if Pronounceable(name) {
+			v += 15 // memorable shape (anona, reviver); a jumble like zsqqsz is not
+		}
 	case "en_freq":
 		v += 5
 	}
@@ -203,6 +205,26 @@ func Value(name, category string, freqRank int) int {
 		v -= 10
 	}
 	return clamp(v, 0, 100)
+}
+
+// Pronounceable: letters only, at least one vowel per three letters, and no run of
+// three consonants. Cheap, but it separates "anona" from "zsqqsz".
+func Pronounceable(name string) bool {
+	vowels, run := 0, 0
+	for _, c := range name {
+		switch {
+		case strings.ContainsRune("aeiouy", c):
+			vowels++
+			run = 0
+		case c >= 'a' && c <= 'z':
+			if run++; run >= 3 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return vowels*3 >= len(name)
 }
 
 func clamp(v, lo, hi int) int { return max(lo, min(hi, v)) }
