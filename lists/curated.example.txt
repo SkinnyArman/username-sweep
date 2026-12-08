@@ -1,0 +1,13 @@
+# Example curated list for scripts/build_long_pool.py. Copy to lists/curated.txt and extend:
+#   cp lists/curated.example.txt lists/curated.txt
+# "[cur_<category>]" starts a section; names in cur_* sections get a demand bonus when
+# ranking (internal/rank). Any whitespace separates names.
+
+[cur_tech]
+developer coding backend frontend opensource
+
+[cur_country]
+deutschland netherlands portugal
+
+[cur_club]
+liverpool juventus barcelona

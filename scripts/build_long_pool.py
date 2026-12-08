@@ -7,7 +7,7 @@ SOURCE_DIR: <lang>_50k.txt frequency lists (hermitdave/FrequencyWords, 2018) for
 en de es fr it pt tr ru id.
 
 Writes:
-  OUT_DIR/pool-curated.txt    lists/curated.txt sections + combos (catlover, gamergirl...)
+  OUT_DIR/pool-curated.txt    lists/curated.txt sections (else lists/curated.example.txt) + combos (catlover, gamergirl...)
   OUT_DIR/pool-long.txt       en_long: English 7-11 letters (top 50k by frequency)
                               lang_long_<xx>: other languages, 7-10 letters (top 20k)
   OUT_DIR/pool-meta-long.tsv  name, category, frequency rank (rank uses cur_* categories
@@ -65,7 +65,8 @@ def add(pool, cat, w, rank=0):
 
 # 1. Hand-curated sections.
 cat = None
-for line in open("lists/curated.txt", encoding="utf-8"):
+curated = "lists/curated.txt" if os.path.exists("lists/curated.txt") else "lists/curated.example.txt"
+for line in open(curated, encoding="utf-8"):
     line = line.split("#", 1)[0].strip()
     if not line:
         continue

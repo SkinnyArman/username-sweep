@@ -1,0 +1,16 @@
+# Example targets file. Copy to ./targets.txt and replace with your own picks:
+#   cp examples/targets.txt targets.txt
+# One name per line, '#' starts a comment, "[tier]" starts a section.
+# Telegram rules: 5-32 chars, starts with a letter, a-z / 0-9 / _, no '__', can't end with '_'.
+# 4-character names exist only as Fragment collectibles and can never be claimed.
+# Don't target real people's or companies' names: Telegram reclaims impersonation squats.
+
+[tier1]
+money
+token
+chain
+
+[tier2]
+river
+cloud
+forest

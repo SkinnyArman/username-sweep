@@ -19,3 +19,9 @@ data/pool/*-summary.txt
 data/pool/retry/
 data/logs/
 data/recheck.json
+
+# What we hunt stays private: target lists and everything generated from them.
+# Examples: examples/targets.txt, lists/curated.example.txt
+/data/
+/targets.txt
+/lists/curated.txt
