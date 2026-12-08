@@ -140,6 +140,10 @@ func watchCmd(args []string) {
 		logger.Print("no telegram session: drops are confirmed via t.me + Fragment only (run ./sweep login to enable claiming)")
 	}
 
+	if _, err := os.Stat(*dir + "/watchlist.txt"); err != nil && bucket != "" && *list == "" {
+		// A fresh checker VM has no list yet: get the scout's before loading.
+		syncOnce(ctx, gcs.New(bucket), *dir, logger)
+	}
 	if *list == "" {
 		*list = *dir + "/huntable.txt"
 		if _, err := os.Stat(*dir + "/watchlist.txt"); err == nil {

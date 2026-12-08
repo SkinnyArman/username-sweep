@@ -210,28 +210,9 @@ func (r *recheck) loop(ctx context.Context, every time.Duration, p *tgPool, clai
 // syncLoop pulls the scout's published lists from the bucket every interval and writes
 // them atomically when they change; the watcher reloads watchlist.txt by itself.
 func syncLoop(ctx context.Context, b *gcs.Client, dir string, every time.Duration, logger *log.Logger, alert func(string)) {
-	files := map[string]string{"watchlist.txt": dir + "/watchlist.txt", "unverified.txt": dir + "/unverified.txt", "scout-status.txt": dir + "/scout-status.txt"}
 	fails := 0
 	for {
-		ok := true
-		for obj, local := range files {
-			data, err := b.Get(ctx, obj)
-			if err == gcs.ErrNotFound {
-				continue // scout hasn't published yet
-			}
-			if err != nil {
-				ok = false
-				logger.Printf("sync %s: %v", obj, err)
-				continue
-			}
-			if old, _ := os.ReadFile(local); string(old) == string(data) {
-				continue
-			}
-			if os.WriteFile(local+".tmp", data, 0o644) == nil && os.Rename(local+".tmp", local) == nil {
-				logger.Printf("synced %s from bucket (%d bytes)", obj, len(data))
-			}
-		}
-		if ok {
+		if syncOnce(ctx, b, dir, logger) {
 			fails = 0
 		} else if fails++; fails == 6 {
 			alert(fmt.Sprintf("⚠️ hunter can't sync from the bucket for %s", 6*every))
@@ -242,4 +223,28 @@ func syncLoop(ctx context.Context, b *gcs.Client, dir string, every time.Duratio
 		case <-time.After(every):
 		}
 	}
+}
+
+// syncOnce pulls the scout's published files that changed; false if any download failed.
+func syncOnce(ctx context.Context, b *gcs.Client, dir string, logger *log.Logger) bool {
+	files := map[string]string{"watchlist.txt": dir + "/watchlist.txt", "unverified.txt": dir + "/unverified.txt", "scout-status.txt": dir + "/scout-status.txt"}
+	ok := true
+	for obj, local := range files {
+		data, err := b.Get(ctx, obj)
+		if err == gcs.ErrNotFound {
+			continue // scout hasn't published yet
+		}
+		if err != nil {
+			ok = false
+			logger.Printf("sync %s: %v", obj, err)
+			continue
+		}
+		if old, _ := os.ReadFile(local); string(old) == string(data) {
+			continue
+		}
+		if os.WriteFile(local+".tmp", data, 0o644) == nil && os.Rename(local+".tmp", local) == nil {
+			logger.Printf("synced %s from bucket (%d bytes)", obj, len(data))
+		}
+	}
+	return ok
 }

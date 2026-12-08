@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Deploy sweep to a VM:   deploy/deploy.sh USER@SERVER_IP [hunter|scout]
-#   hunter (default): watcher + Telegram session + auto-claim
+# Deploy sweep to a VM:   deploy/deploy.sh USER@SERVER_IP [hunter|scout|checker] [SHARD]
+#   hunter (default): watches hot names, owns the Telegram sessions, verifies + claims
 #   scout:            nonstop classify/rank, publishes to the bucket (no Telegram session)
+#   checker:          watches its SHARD (e.g. 1/2) of the warm + cold names on its own IP
+#                     range and hands drops to the hunter via the bucket (no secrets at all)
 # Set SWEEP_BUCKET (env or .env) to sync hunter <-> scout through Cloud Storage.
 #
 # Safe to re-run: rebuilds and replaces the binary, .env and service. Data files are
@@ -16,9 +18,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export COPYFILE_DISABLE=1   # no macOS ._ files in the tarballs
 
-HOST=${1:?usage: deploy/deploy.sh USER@SERVER_IP [hunter|scout]}
+HOST=${1:?usage: deploy/deploy.sh USER@SERVER_IP [hunter|scout|checker] [SHARD]}
 ROLE=${2:-hunter}
-case $ROLE in hunter) UNIT=sweep ;; scout) UNIT=sweep-scout ;; *) echo "role must be hunter or scout"; exit 1 ;; esac
+SHARD=${3:-1/1}
+case $ROLE in hunter | checker) UNIT=sweep ;; scout) UNIT=sweep-scout ;; *) echo "role must be hunter, scout or checker"; exit 1 ;; esac
 SSH="ssh -o StrictHostKeyChecking=accept-new $HOST"
 S=""; [ "${HOST%%@*}" = root ] || S="sudo"   # non-root logins (Google Cloud) need sudo
 BUCKET=${SWEEP_BUCKET:-$(sed -n 's/^SWEEP_BUCKET=//p' .env 2>/dev/null || true)}
@@ -46,21 +49,29 @@ cp "deploy/$UNIT.service" "$STAGE/$UNIT.service"
 # .env: secrets the role needs + server-specific settings.
 if [ "$ROLE" = scout ]; then
   grep -E '^(TG_BOT_TOKEN|TG_CHAT_ID)=' .env > "$STAGE/.env" || true   # alerts only, no Telegram login
+elif [ "$ROLE" = checker ]; then
+  : > "$STAGE/.env"   # no secrets: the hunter reports on checkers
 else
   grep -vE '^(SWEEP_IPV6_PREFIX|SWEEP_BUCKET)=' .env > "$STAGE/.env" || true
 fi
 [ -n "$PREFIX" ] && echo "SWEEP_IPV6_PREFIX=$PREFIX" >> "$STAGE/.env"
 [ -n "$BUCKET" ] && echo "SWEEP_BUCKET=$BUCKET" >> "$STAGE/.env"
+# t.me answers one IPv6 range honestly up to ~120 checks/min (measured with `sweep ratetest`),
+# so every role stays at or below 100/min. The hunter watches only hot names and verifies
+# what the checkers hand over; the checkers split warm + cold between them.
+if [ "$ROLE" = checker ]; then
+  echo "SWEEP_WATCH_ARGS=-handoff -tiers warm,cold -shard $SHARD -every warm=2h,cold=20h -per-min 60 -max-per-min 100 -c 16" >> "$STAGE/.env"
+fi
 if [ "$ROLE" = hunter ] && ! grep -q '^SWEEP_WATCH_ARGS=' "$STAGE/.env"; then
-  if [ -n "$PREFIX" ]; then   # IPv6 rotation: start at 300/min, climb to 2400/min while t.me answers honestly
-    echo 'SWEEP_WATCH_ARGS=-per-min 60 -max-per-min 100 -c 16 -every hot=10m,warm=2h,cold=24h -max-tg-per-hour 20 -tg-per-day 120 -recheck-every 30m' >> "$STAGE/.env"
+  if [ -n "$PREFIX" ]; then
+    echo 'SWEEP_WATCH_ARGS=-take-handoffs -every hot=6m,warm=off,cold=off -per-min 60 -max-per-min 100 -c 16 -max-tg-per-hour 20 -tg-per-day 120 -recheck-every 30m' >> "$STAGE/.env"
   else
     echo 'SWEEP_WATCH_ARGS=-per-min 20 -max-per-min 40 -c 4 -max-tg-per-hour 30' >> "$STAGE/.env"
   fi
 fi
 if [ "$ROLE" = scout ] && ! grep -q '^SWEEP_SCOUT_ARGS=' "$STAGE/.env"; then
   if [ -n "$PREFIX" ]; then
-    echo 'SWEEP_SCOUT_ARGS=-per-min 200 -max-per-min 1500 -c 64' >> "$STAGE/.env"
+    echo 'SWEEP_SCOUT_ARGS=-per-min 60 -max-per-min 100 -c 16' >> "$STAGE/.env"
   else
     echo 'SWEEP_SCOUT_ARGS=-per-min 20 -max-per-min 40 -c 4' >> "$STAGE/.env"
   fi
@@ -68,7 +79,7 @@ fi
 
 # Data (uploaded only if missing on the server).
 mkdir -p "$DATA/data/pool" "$DATA/data/scout"
-cp targets.txt "$DATA/"
+cp targets.txt "$DATA/" 2>/dev/null || true
 cp data/pool/targets.txt data/pool/meta.tsv "$DATA/data/pool/" 2>/dev/null || true
 cp data/freq.tsv "$DATA/data/" 2>/dev/null || true
 if [ "$ROLE" = hunter ]; then
@@ -80,7 +91,7 @@ if [ "$ROLE" = hunter ]; then
     [ -f "$f" ] && cp "$f" "$DATA/data/"
   done
   cp data/pool/huntable.txt data/pool/unhuntable.txt "$DATA/data/pool/" 2>/dev/null || true
-else
+elif [ "$ROLE" = scout ]; then
   # Candidate pools are generated (scripts/build_*pool.py), not server state: always replace.
   mkdir -p "$STAGE/data/scout"
   cp data/scout/pool-*.txt data/scout/pool-meta*.tsv "$STAGE/data/scout/"

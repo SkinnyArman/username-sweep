@@ -66,9 +66,12 @@ func TestKeepFiltersTheList(t *testing.T) {
 func TestHandedOffWaitsAndStaysQuiet(t *testing.T) {
 	calls, events := 0, 0
 	w := New(Config{
-		Authority: func(context.Context, string, string) (Outcome, string) { calls++; return OutHandedOff, "handed to the hunter" },
-		OnEvent:   func(context.Context, Event) { events++ },
-		Logf:      func(string, ...any) {},
+		Authority: func(context.Context, string, string) (Outcome, string) {
+			calls++
+			return OutHandedOff, "handed to the hunter"
+		},
+		OnEvent: func(context.Context, Event) { events++ },
+		Logf:    func(string, ...any) {},
 	}, nil)
 	w.names["bravo"] = &Name{Name: "bravo", Tier: "cold", Occupied: true, SeenProfile: true}
 	w.askAuthority(context.Background(), "bravo", "cold")
