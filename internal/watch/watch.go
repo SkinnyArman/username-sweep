@@ -50,7 +50,8 @@ const (
 	OutOccupied                  // Telegram says someone still holds it
 	OutUnhuntable                // reserved / Fragment-only
 	OutError
-	OutDeferred // couldn't ask Telegram now (budget used up, flood wait, error): retry on a later check, no alert
+	OutDeferred  // couldn't ask Telegram now (budget used up, flood wait, error): retry on a later check, no alert
+	OutHandedOff // passed to another machine that asks Telegram (checker mode): don't re-send for a while, no alert
 )
 
 // Authority checks (and possibly claims) a name with Telegram itself.
@@ -85,8 +86,9 @@ type Event struct {
 
 type Config struct {
 	DataDir      string
-	ListFile     string                   // names to watch (name<TAB>tier<TAB>status); default DataDir/huntable.txt
-	Intervals    map[string]time.Duration // per tier; missing tier -> DefaultEvery
+	ListFile     string                       // names to watch (name<TAB>tier<TAB>status); default DataDir/huntable.txt
+	Intervals    map[string]time.Duration     // per tier; missing tier -> DefaultEvery; negative = never check on a timer
+	Keep         func(name, tier string) bool // optional: watch only names it accepts (tier filter, shard)
 	DefaultEvery time.Duration
 	PerMinute    float64 // max HTTP requests per minute (all kinds)
 	Workers      int
@@ -137,8 +139,8 @@ func New(cfg Config, c *check.Client) *Watcher {
 }
 
 func (w *Watcher) every(tier string) time.Duration {
-	if d, ok := w.cfg.Intervals[tier]; ok && d > 0 {
-		return d
+	if d, ok := w.cfg.Intervals[tier]; ok && d != 0 {
+		return max(d, 0) // negative: off
 	}
 	if w.cfg.DefaultEvery > 0 {
 		return w.cfg.DefaultEvery
@@ -169,6 +171,9 @@ func (w *Watcher) Load() error {
 	keep := map[string]bool{}
 	for _, r := range rows {
 		name, tier, status := r[0], col(r, 1), col(r, 2)
+		if w.cfg.Keep != nil && !w.cfg.Keep(name, tier) {
+			continue
+		}
 		keep[name] = true
 		if n, ok := w.names[name]; ok {
 			if n.Tier != tier {
@@ -176,8 +181,8 @@ func (w *Watcher) Load() error {
 				// instead of waiting for the slot booked on the old one.
 				old := w.every(n.Tier)
 				n.Tier = tier
-				if w.every(tier) < old {
-					w.push(n, now.Add(stagger(name, w.every(tier))))
+				if e := w.every(tier); e > 0 && (old == 0 || e < old) {
+					w.push(n, now.Add(stagger(name, e)))
 				} else {
 					w.push(n, now.Add(w.every(tier)))
 				}
@@ -212,8 +217,12 @@ func prio(tier string) int {
 }
 
 // push (re)schedules n; any item queued for it before is ignored when popped. w.mu held.
+// Names in a tier that's off are only unscheduled (they can still be checked via Suspect).
 func (w *Watcher) push(n *Name, due time.Time) {
 	n.gen++
+	if w.every(n.Tier) == 0 {
+		return
+	}
 	heap.Push(&w.q[prio(n.Tier)], &item{name: n.Name, due: due, gen: n.gen, prio: prio(n.Tier)})
 }
 
@@ -478,8 +487,8 @@ func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 			delete(w.names, name) // ours now / never claimable: stop watching
 		case OutFree:
 			n.Occupied, n.Hidden, n.Changes, n.LastChange = false, false, n.Changes+1, time.Now()
-		case OutOccupied:
-			n.Hidden = true // t.me empty but held: re-ask at most every HiddenRecheck
+		case OutOccupied, OutHandedOff:
+			n.Hidden = true // t.me empty but held (or handed off): re-ask at most every HiddenRecheck
 		case OutDeferred:
 			n.AuthorityAt = time.Time{} // still counted as held; the next t.me check asks again
 		}
@@ -495,11 +504,25 @@ func (w *Watcher) askAuthority(ctx context.Context, name, tier string) {
 		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "UNHUNTABLE", Detail: detail})
 	case OutOccupied:
 		w.emit(ctx, Event{Name: name, Tier: tier, Kind: "FALSE_ALARM", Detail: detail})
-	case OutDeferred:
-		// quiet: retried on the next check
+	case OutDeferred, OutHandedOff:
+		// quiet: retried on the next check / the other machine reports it
 	default:
 		w.cfg.Logf("authority %s: %s", name, detail)
 	}
+}
+
+// Suspect checks a name now because another machine (a checker on its own IP range)
+// saw it go empty. It takes the normal path: a t.me look here, then the extra looks and
+// Telegram. Names we don't watch, or already know as free, are ignored.
+func (w *Watcher) Suspect(ctx context.Context, name string) bool {
+	w.mu.Lock()
+	n, ok := w.names[name]
+	ok = ok && n.Occupied
+	w.mu.Unlock()
+	if ok {
+		go w.checkOne(ctx, name)
+	}
+	return ok
 }
 
 // Emit records an event from outside the watch loop (e.g. the reserved re-check) so it
@@ -604,7 +627,9 @@ func (w *Watcher) save() {
 		if n.Checks > 0 {
 			a.checked++
 		}
-		dailyLoad += float64(24*time.Hour) / float64(w.every(n.Tier))
+		if e := w.every(n.Tier); e > 0 {
+			dailyLoad += float64(24*time.Hour) / float64(e)
+		}
 	}
 	up := time.Since(w.started)
 	var b strings.Builder
@@ -620,7 +645,11 @@ func (w *Watcher) save() {
 	sort.Strings(tl)
 	for _, t := range tl {
 		a := tiers[t]
-		fmt.Fprintf(&b, "%-8s %7d %9s %8d %10d %9d\n", t, a.total, w.every(t), a.occ, a.free, a.checked)
+		every := "off"
+		if e := w.every(t); e > 0 {
+			every = e.String()
+		}
+		fmt.Fprintf(&b, "%-8s %7d %9s %8d %10d %9d\n", t, a.total, every, a.occ, a.free, a.checked)
 	}
 	b.WriteString("\nrecent events:\n")
 	if len(recent) == 0 {

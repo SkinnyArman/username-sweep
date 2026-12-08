@@ -42,12 +42,20 @@ func watchCmd(args []string) {
 	rankEvery := fs.Duration("rank-every", 24*time.Hour, "re-rank the list this often (0 = never)")
 	rankArgs := fs.String("rank-args", "-rps 2 -hot 200 -warm 1500", "flags for the periodic `sweep rank`")
 	recheckEvery := fs.Duration("recheck-every", 10*time.Minute, "ask Telegram about one reserved name this often (0 = off)")
+	onlyTiers := fs.String("tiers", "", "watch only these tiers (comma list; default all)")
+	shard := fs.String("shard", "", "watch only shard i of n of the list, e.g. 1/2 (checker VMs split the cold names)")
+	handoff := fs.Bool("handoff", false, "checker mode: no Telegram; hand names that look dropped to the hunter via the bucket")
+	takeHandoff := fs.Bool("take-handoffs", false, "hunter: verify and claim names the checker VMs hand over via the bucket")
 	fs.Parse(args)
 
 	env.Load(".env")
 	iv := map[string]time.Duration{}
 	for _, kv := range strings.Split(*intervals, ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
+		if v == "off" {
+			iv[k] = -1 // never on a timer (e.g. the hunter leaves cold names to checker VMs)
+			continue
+		}
 		d, err := time.ParseDuration(v)
 		if !ok || err != nil || d <= 0 {
 			fatal(fmt.Errorf("bad -every entry %q", kv))
@@ -80,9 +88,22 @@ func watchCmd(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	keep, err := nameFilter(*onlyTiers, *shard)
+	if err != nil {
+		fatal(err)
+	}
+	bucket := os.Getenv("SWEEP_BUCKET")
+	if (*handoff || *takeHandoff) && bucket == "" {
+		fatal(errors.New("-handoff / -take-handoffs need SWEEP_BUCKET"))
+	}
+
 	var authority watch.Authority
 	var pool *tgPool
-	if accts := tgx.Accounts(*dir); len(accts) > 0 {
+	if *handoff {
+		// Never open the Telegram sessions here: one process per session, and that's the hunter.
+		authority = handoffAuthority(gcs.New(bucket), logger)
+		logger.Printf("checker mode: tiers=%q shard=%q, drops go to gs://%s/%s", *onlyTiers, *shard, bucket, handoffPrefix)
+	} else if accts := tgx.Accounts(*dir); len(accts) > 0 {
 		var sessions []*tgx.Session
 		for _, n := range accts {
 			cfg, _ := tgx.LoadAccount(*dir, n)
@@ -159,10 +180,15 @@ func watchCmd(args []string) {
 			if pool == nil {
 				return "telegram: not logged in (alert-only)"
 			}
-			return fmt.Sprintf("claimed so far %d · spare holder channels %d · %s · %s", pool.Claimed(), pool.Spare(), pool.Status(), rc.status())
+			s := fmt.Sprintf("claimed so far %d · spare holder channels %d · %s · %s", pool.Claimed(), pool.Spare(), pool.Status(), rc.status())
+			if *takeHandoff {
+				s += fmt.Sprintf(" · drops handed over by checkers %d", handoffsTaken.Load())
+			}
+			return s
 		},
 		DataDir:      *dir,
 		ListFile:     *list,
+		Keep:         keep,
 		Intervals:    iv,
 		DefaultEvery: 2 * time.Hour,
 		PerMinute:    *perMin,
@@ -198,10 +224,16 @@ func watchCmd(args []string) {
 	if err := bot.Send(ctx, "👀 sweep watcher started — "+mode); err != nil {
 		logger.Printf("bot: %v", err)
 	}
-	if b := os.Getenv("SWEEP_BUCKET"); b != "" {
-		// Scout ranks and publishes; the hunter just pulls.
+	if b := bucket; b != "" {
+		// Scout ranks and publishes; the hunter (and the checkers) just pull.
 		go syncLoop(ctx, gcs.New(b), *dir, 5*time.Minute, logger, func(m string) { bot.Send(ctx, m) })
 		logger.Printf("syncing watchlist from gs://%s every 5m (local re-rank off)", b)
+		if *takeHandoff {
+			go takeHandoffs(ctx, gcs.New(b), w, 30*time.Second, logger, func(m string) { bot.Send(ctx, m) })
+		}
+		if *handoff {
+			go heartbeat(ctx, gcs.New(b), *dir, logger)
+		}
 	} else if *rankEvery > 0 {
 		go rankLoop(ctx, *rankEvery, *rankArgs, journal, logger)
 	}

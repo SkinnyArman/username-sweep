@@ -94,3 +94,37 @@ func (c *Client) Get(ctx context.Context, object string) ([]byte, error) {
 		"/o/" + url.PathEscape(object) + "?alt=media"
 	return c.do(ctx, http.MethodGet, u, nil)
 }
+
+// List returns the names of objects that start with prefix (up to 1000; enough for a
+// handoff queue that's drained every few seconds).
+func (c *Client) List(ctx context.Context, prefix string) ([]string, error) {
+	u := "https://storage.googleapis.com/storage/v1/b/" + url.PathEscape(c.Bucket) +
+		"/o?fields=items(name)&prefix=" + url.QueryEscape(prefix)
+	b, err := c.do(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Items []struct {
+			Name string `json:"name"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, fmt.Errorf("gcs: list %s: %w", prefix, err)
+	}
+	names := make([]string, len(r.Items))
+	for i, it := range r.Items {
+		names[i] = it.Name
+	}
+	return names, nil
+}
+
+// Delete removes bucket/object. A missing object is not an error.
+func (c *Client) Delete(ctx context.Context, object string) error {
+	u := "https://storage.googleapis.com/storage/v1/b/" + url.PathEscape(c.Bucket) + "/o/" + url.PathEscape(object)
+	_, err := c.do(ctx, http.MethodDelete, u, nil)
+	if err == ErrNotFound {
+		return nil
+	}
+	return err
+}
