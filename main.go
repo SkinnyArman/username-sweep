@@ -9,6 +9,8 @@
 //	sweep scout      nonstop funnel: classify pools, rank, publish watchlist to the bucket
 //	sweep claim X    park @X on a holder channel right now
 //	sweep holders    list claimed names; -prepare N makes spare holder channels
+//	sweep ratetest   measure how many t.me checks/min this VM's IPv6 range gets honestly
+//	sweep iptest     prove IPv6 source rotation works on a server
 package main
 
 import (
